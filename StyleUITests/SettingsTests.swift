@@ -122,6 +122,7 @@ final class SettingsTests: XCTestCase {
             XCTAssertTrue(request.isEnabled && request.isHittable); request.tap()
             let cancel = app.buttons["workspace.import.cancel"]
             XCTAssertTrue(cancel.waitForExistence(timeout: 10), "Files must finish presenting before checking its controls")
+            XCTAssertTrue(app.searchFields.firstMatch.waitForExistence(timeout: 20), "Files controls must finish loading before checking container hit testing")
             waitForElement(cancel, matching: "exists == true AND hittable == true AND enabled == true", app: app)
             XCTAssertTrue(cancel.isHittable)
             keepScreenshot(app, name: "settings-folder-over-existing-sheet-\(attempt)")
