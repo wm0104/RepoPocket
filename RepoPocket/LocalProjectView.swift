@@ -132,6 +132,7 @@ struct LocalProjectView: View {
                     switch action {
                     case .newFile, .newFolder: sheet = .files(action)
                     case .importFiles: importer.picker = WorkspaceImportRequest(kind: .files)
+                    case .importPhotos: importer.pickingPhotos = true
                     case .importFolder: importer.picker = WorkspaceImportRequest(kind: .folder)
                     }
                 }),

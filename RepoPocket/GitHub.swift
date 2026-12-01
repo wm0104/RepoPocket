@@ -1085,6 +1085,47 @@ final class GitHub: ObservableObject {
         return bytes
     }
     // END RemoteBranchMerge transport
+    // BEGIN CommentPhoto transport
+    func commentPhotoUploadAccess(_ repo: String) async throws -> Int {
+        try ensureActiveAccount(); try Task.checkCancellation()
+        struct Access: Decodable {
+            struct Permissions: Decodable { let push: Bool? }
+            let id: Int
+            let permissions: Permissions?
+        }
+        let r = try request(url(Self.repoPath(repo)))
+        let (data, response) = try await session.data(for: r, delegate: OfficialUpdateRedirectPolicy())
+        try check(data, response, operation: "检查照片附件权限")
+        let info = try JSONDecoder().decode(Access.self, from: data)
+        try ensureActiveAccount(); try Task.checkCancellation()
+        guard info.id > 0, info.permissions?.push == true else { throw AppError(text: CommentPhotoRules.permissionHelp) }
+        return info.id
+    }
+    func uploadCommentPhoto(_ repo: String, photo: CommentPhotoAttachment) async throws -> String {
+        // Recheck permission immediately before each upload; choosing photos never writes remotely.
+        let repositoryID = try await commentPhotoUploadAccess(repo)
+        try ensureActiveAccount(); try Task.checkCancellation()
+        let attributes = try FileManager.default.attributesOfItem(atPath: photo.file.path)
+        guard attributes[.type] as? FileAttributeType == .typeRegular,
+              let bytes = (attributes[.size] as? NSNumber)?.int64Value, bytes == photo.byteCount,
+              bytes > 0, bytes <= CommentPhotoRules.maximumBytes else { throw AppError(text: "照片文件无效、大小已变化或超过 10 MiB，请重新选择。") }
+        let endpoint = try CommentPhotoRules.uploadURL(repositoryID: repositoryID, name: photo.file.lastPathComponent, contentType: photo.contentType)
+        var r = try request(endpoint, method: "POST", binary: true)
+        r.setValue(String(bytes), forHTTPHeaderField: "Content-Length")
+        let (data, response) = try await session.upload(for: r, fromFile: photo.file, delegate: OfficialUpdateRedirectPolicy())
+        do { try check(data, response, operation: "上传 GitHub 原生评论照片") }
+        catch let error as GitHubAPIError {
+            if [403, 404].contains(error.status) { throw AppError(text: error.localizedDescription + "\n" + CommentPhotoRules.permissionHelp) }
+            throw error
+        }
+        try ensureActiveAccount(); try Task.checkCancellation()
+        guard (response as? HTTPURLResponse)?.statusCode == 201, data.count <= 16_384 else {
+            throw AppError(text: "未收到 GitHub 照片上传成功确认（201），未发送评论。")
+        }
+        struct Attachment: Decodable { let url: String }
+        return try CommentPhotoRules.validatedAssetURL(JSONDecoder().decode(Attachment.self, from: data).url)
+    }
+    // END CommentPhoto transport
     func communityMutate(_ repo: String, action: CommunityMutation, title: String = "", text: String = "") async throws -> Data {
         try ensureActiveAccount(); try Task.checkCancellation()
         let change = try CommunityMutationRules.request(action, title: title, text: text)

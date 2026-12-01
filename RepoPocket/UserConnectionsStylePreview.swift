@@ -312,7 +312,10 @@ private final class ConnectionsPreviewProtocol: URLProtocol {
         client?.urlProtocolDidFinishLoading(self)
     }
     private static let issue = #"{"id":601,"number":4,"title":"Add English support","state":"open","html_url":"https://github.com/fixture-owner/sample/issues/4","body":"Issue fixture body","comments":2,"updated_at":"2026-10-19T00:00:00Z","user":{"login":"fixture-follower"}}"#
-    static let repository = #"{"id":504,"name":"sample","full_name":"fixture-owner/sample","default_branch":"main","owner":{"id":401,"login":"fixture-owner"},"html_url":"https://github.com/fixture-owner/sample","permissions":{"push":false}}"#
+    static var repository: String {
+        let push = ProcessInfo.processInfo.arguments.contains("-comment-photos-writable-preview")
+        return #"{"id":504,"name":"sample","full_name":"fixture-owner/sample","default_branch":"main","owner":{"id":401,"login":"fixture-owner"},"html_url":"https://github.com/fixture-owner/sample","permissions":{"push":\#(push)}}"#
+    }
     private static func body(_ request: URLRequest) -> Data? {
         if let data = request.httpBody { return data }
         guard let stream = request.httpBodyStream else { return nil }

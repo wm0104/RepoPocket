@@ -45,6 +45,8 @@ struct UploadView: View {
     }
     @State private var note = "Upload via RepoPocket"
     @State private var picking = false
+    @State private var pickingPhotos = false
+    @State private var photoResult: Result<PhotoLibrarySelection?, Error>?
     @State private var pickingInbox = false
     @State private var inboxSelection: [URL] = []
     @State private var busy = false
@@ -86,6 +88,17 @@ struct UploadView: View {
                 Button("好", role: .cancel) { alertText = "" }
             } message: { Text(alertText) }
             .fileImporter(isPresented: $picking, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in Task { await select(result) } }
+            .sheet(isPresented: $pickingPhotos, onDismiss: {
+                let result = photoResult; photoResult = nil
+                guard api.isCurrentSession else { return }
+                do {
+                    if let selection = try result?.get() { Task { await selectPhotos(selection) } }
+                } catch { alertText = error.localizedDescription }
+            }) {
+                PhotoLibraryPicker(isValid: { api.isCurrentSession }) { result in
+                    photoResult = result; pickingPhotos = false
+                }
+            }
             .sheet(isPresented: $confirmCommit) {
                 AppNavigationStack {
                     List {
@@ -197,6 +210,7 @@ struct UploadView: View {
             Text("本地文件").font(.caption).foregroundStyle(.secondary).softGroupedRow(top: true)
             Button("待上传文件") { pickingInbox = true }.disabled(busy).softGroupedRow()
             Button { picking = true } label: { Label("选择文件", systemImage: "folder.badge.plus").padding(.vertical, 4) }.disabled(busy).softGroupedRow()
+            Button { pickingPhotos = true } label: { Label("选择照片", systemImage: "photo.on.rectangle").padding(.vertical, 4) }.disabled(busy).softGroupedRow()
         }
     }
     private func removePending(_ id: UUID) {
@@ -368,6 +382,23 @@ struct UploadView: View {
             queue[index].select(folder: (path as NSString).deletingLastPathComponent, replacementPath: path, sha: sha, head: head)
         } catch { if !RefreshFailure.isCancellation(error) { alertText = error.localizedDescription } }
     }
+    @MainActor private func selectPhotos(_ selection: PhotoLibrarySelection) async {
+        guard !busy, api.isCurrentSession else { return }
+        busy = true; progress = 0
+        defer { busy = false }
+        do {
+            let owner = staging, total = try queuedUploadBytes()
+            let pending = try await Task.detached(priority: .userInitiated) {
+                try owner.stagePhotos(selection, queuedBytes: total)
+            }.value
+            guard api.isCurrentSession, !Task.isCancelled else {
+                for item in pending { if let file = item.local { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) } }
+                return
+            }
+            queue.append(contentsOf: pending)
+            await prepareInheritedTargets()
+        } catch { if !RefreshFailure.isCancellation(error), api.isCurrentSession { alertText = error.localizedDescription } }
+    }
     private func select(_ result: Result<[URL], Error>) async {
         busy = true; progress = 0
         defer { busy = false }
@@ -449,5 +480,25 @@ struct UploadView: View {
 
 private final class UploadStaging: ObservableObject {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("RepoPocket-upload-" + UUID().uuidString, isDirectory: true)
+    func stagePhotos(_ selection: PhotoLibrarySelection, queuedBytes: Int64) throws -> [PendingRepoItem] {
+        var pending: [PendingRepoItem] = [], total = queuedBytes, accepted = false
+        defer {
+            if !accepted { for item in pending { if let file = item.local { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) } } }
+            withExtendedLifetime(selection) {}
+        }
+        for source in selection.files {
+            try Task.checkCancellation()
+            let size = (try FileManager.default.attributesOfItem(atPath: source.path)[.size] as? NSNumber)?.int64Value ?? Int64.max
+            total = try RepoQueue.addingUploadBytes(size, to: total)
+            let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let copy = folder.appendingPathComponent(source.lastPathComponent)
+            do { try FileManager.default.moveItem(at: source, to: copy) }
+            catch { try? FileManager.default.removeItem(at: folder); throw error }
+            pending.append(PendingRepoItem(local: copy, size: size))
+        }
+        accepted = true
+        return pending
+    }
     deinit { try? FileManager.default.removeItem(at: root) }
 }

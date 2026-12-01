@@ -379,7 +379,12 @@ print("PASS production native switch geometry: Actions, 2pt overflow, sibling an
                  for name in re.findall(r'final class (\w+): XCTestCase', text)
                  for method in re.findall(r'(?m)^    func (test\w+)\(', text)}
         baseline = {case for case in cases if '/RepositoryOperationsTests/' not in case and '/RepositoryCollectionsTests/' not in case}
-        self.assertEqual(len(baseline), 91, 'Retain unrelated UI coverage and include repository history preview regressions')
+        self.assertEqual(len(baseline), 94, 'Retain unrelated UI coverage and include photo import regressions')
+        self.assertTrue({
+            'RepoPocketStyleUITests/UploadEditorTests/testPhotoLibraryOpensAndCancellationKeepsUploadQueue',
+            'RepoPocketStyleUITests/StyleBoundaryTests/testLocalPhotoLibraryCancelsAtRootAndNestedDirectory',
+            'RepoPocketStyleUITests/StyleBoundaryTests/testCommentPhotoLibraryCancellationPreservesQuotedDraft',
+        } <= baseline)
         commit_theme = 'RepoPocketStyleUITests/CommitFileTests/testCommitDiffAndCompleteFileOpenInLightAndDarkWithoutCrashing'
         self.assertIn(commit_theme, baseline)
         self.assertEqual(len({case for case in cases if '/RepositoryOperationsTests/' in case}), 6)
@@ -390,7 +395,7 @@ print("PASS production native switch geometry: Actions, 2pt overflow, sibling an
         self.assertIn('-only-testing:' + accepted_device_check, self.selection('device-feedback-recheck', 'selected'))
         folder_picker = 'RepoPocketStyleUITests/SettingsTests/testFolderPickerCancelsAndSettingsRemainResponsive'
         self.assertIn(folder_picker, baseline)
-        for group, count in [('boundaries-a', 25), ('boundaries-b', 26), ('editors', 51)]:
+        for group, count in [('boundaries-a', 25), ('boundaries-b', 28), ('editors', 52)]:
             arguments = self.selection('all', group)
             self.assertEqual(len(arguments), len(set(arguments)), group)
             only = [item.split(':', 1)[1] for item in arguments if item.startswith('-only-testing:')]

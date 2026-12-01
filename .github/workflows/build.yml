@@ -185,7 +185,10 @@ jobs:
       - name: Test continuous community groups
         run: python3 Tests/test_compact_community_groups.py
       - name: Test inherited upload destinations and overwrite confirmation
-        run: python3 Tests/test_upload_destination.py
+        run: |
+          python3 Tests/test_upload_destination.py
+          python3 Tests/test_photo_library.py
+          python3 Tests/test_comment_photos.py
       - name: Test strict repository upload size and aggregate boundaries
         run: python3 Tests/test_repository_upload_limits.py
       - name: Test mobile editor, directory search and exact pushed builds

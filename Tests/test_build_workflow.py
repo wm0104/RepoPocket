@@ -111,7 +111,7 @@ class BuildWorkflowTests(unittest.TestCase):
     def test_python_scripts_use_organized_existing_paths(self):
         import re
         scripts = set((REPO_ROOT / 'Tests').glob('test_*.py'))
-        commands = re.findall(r'run: python3 (Tests/test_\S+)', self.source)
+        commands = re.findall(r'(?m)^[ \t]*(?:run:[ \t]*)?python3[ \t]+(Tests/test_[^\s]+\.py)[ \t]*$', self.source)
         self.assertEqual(len(commands), len(scripts))
         self.assertEqual({REPO_ROOT / command for command in commands}, scripts)
         self.assertTrue(all(command.startswith('Tests/test_') for command in commands))

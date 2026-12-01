@@ -1292,6 +1292,38 @@ final class StyleBoundaryTests: XCTestCase {
         XCTAssertTrue(delivered.waitForExistence(timeout: 20))
         XCTAssertTrue(app.buttons["reply-comment-73"].exists)
     }
+    func testCommentPhotoLibraryCancellationPreservesQuotedDraft() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-style-preview", "-user-connections-style-preview", "-comment-photos-writable-preview"]
+        app.launch()
+        expandHomeIssues(in: app)
+        let issue = app.buttons["home-issue-4"]
+        XCTAssertTrue(issue.waitForExistence(timeout: 20)); issue.tap()
+        XCTAssertTrue(app.staticTexts["Issue fixture body"].waitForExistence(timeout: 15))
+        app.buttons["讨论评论"].tap()
+        let reply = app.buttons["reply-comment-71"]
+        XCTAssertTrue(reply.waitForExistence(timeout: 15)); reply.tap()
+        let editor = app.textViews["Markdown 正文"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 10)); editor.tap(); editor.typeText("preserved photo draft")
+        let choose = app.buttons["comment-choose-photos"]
+        let form = app.tables.firstMatch.exists ? app.tables.firstMatch : app.collectionViews.firstMatch
+        reveal(choose, in: app, scroll: form)
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: choose)], timeout: 15), .completed)
+        choose.tap()
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == false"), object: choose)], timeout: 15), .completed)
+        let nativeCancel = app.buttons.matching(NSPredicate(format: "(label == %@ OR label == %@) AND hittable == true", "取消", "Cancel")).firstMatch
+        XCTAssertTrue(nativeCancel.waitForExistence(timeout: 15), app.debugDescription)
+        keepScreenshot(app, name: "comment-system-photo-library")
+        nativeCancel.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        XCTAssertEqual(editor.value as? String, "preserved photo draft")
+        let recipient = app.staticTexts["reply-recipient"]
+        for _ in 0..<5 { if recipient.exists && recipient.isHittable { break }; app.swipeDown() }
+        XCTAssertTrue(recipient.waitForExistence(timeout: 10))
+        XCTAssertEqual(recipient.label, "回复 @fixture-follower")
+        XCTAssertTrue(app.buttons["发送"].isEnabled)
+    }
     func testActivityCalendarSelectsDayAndShowsEvents() {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -1395,6 +1427,42 @@ final class StyleBoundaryTests: XCTestCase {
         app.buttons["关闭"].tap()
         XCTAssertTrue(file.waitForExistence(timeout: 10), "Cancelling confirmation must retain the selected file")
     }
+    func testLocalPhotoLibraryCancelsAtRootAndNestedDirectory() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-style-preview", "-local-git-style-preview"]
+        app.launch()
+        openProjectRootAddMenu(app)
+        XCTAssertTrue(app.buttons["导入照片"].waitForExistence(timeout: 5))
+        app.buttons["导入照片"].tap()
+        cancelSystemPhotoLibrary(app)
+        XCTAssertTrue(app.buttons["localgit.project-actions"].waitForExistence(timeout: 10))
+        openProjectFiles(app)
+        for name in ["目标", "子目录"] {
+            let matches = app.buttons.matching(identifier: name)
+            let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in matches.allElementsBoundByIndex.contains { $0.isHittable } }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed)
+            matches.allElementsBoundByIndex.first(where: { $0.isHittable })!.tap()
+        }
+        let destination = app.staticTexts["添加目标：目标/子目录"]
+        XCTAssertTrue(destination.waitForExistence(timeout: 10))
+        let add = app.buttons["localgit.add"]
+        add.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.buttons["导入照片"].waitForExistence(timeout: 5))
+        app.buttons["导入照片"].tap()
+        cancelSystemPhotoLibrary(app)
+        XCTAssertTrue(destination.waitForExistence(timeout: 10))
+        XCTAssertEqual(add.label, "添加到目标/子目录")
+        keepScreenshot(app, name: "local-photo-import-destination")
+    }
+
+    private func cancelSystemPhotoLibrary(_ app: XCUIApplication) {
+        let cancel = app.buttons.matching(NSPredicate(format: "label == %@ OR label == %@", "取消", "Cancel")).firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 15), app.debugDescription)
+        cancel.tap()
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: cancel)], timeout: 10), .completed)
+    }
+
     func testLocalImportDestinationClosesAtNestedFolder() {
         continueAfterFailure = false
         let app = XCUIApplication()

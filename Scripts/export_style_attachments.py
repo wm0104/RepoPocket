@@ -56,6 +56,7 @@ download_lifecycle = file_feedback | {'local-file-sheet-dismissed', 'release-com
 file_edit = {'remote-file-editor-cancelled', 'source-preview-left', 'source-preview-right', 'source-editor-left', 'source-editor-right'}
 file_edit.update({'mobile-editor-saved-preview', 'source-native-file-search', 'repository-file-folder-search', 'repository-search-opened-code'})
 diagnostics = {'account-switch-failure', 'account-control-failure'}
+diagnostics.update({'upload-system-photo-library', 'local-photo-import-destination', 'comment-system-photo-library'})
 diagnostics.update({'mobile-editor-create-menu', 'source-native-find-start'})
 diagnostics.add('workflow-log-long-located')
 diagnostics.add('disclosure-stability-timing-and-ax')

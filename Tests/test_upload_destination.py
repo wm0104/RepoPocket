@@ -13,6 +13,9 @@ class UploadDestinationBehavior(unittest.TestCase):
     def test_staged_files_live_with_the_upload_session(self):
         view = (ROOT / "RepoPocket/UploadView.swift").read_text(encoding="utf-8")
         staging = view[view.index("private final class UploadStaging:"):]
+        rules = (ROOT / "RepoPocket/RepoQueue.swift").read_text(encoding="utf-8")
+        rules = rules.split("struct StreamingBlobHash", 1)[0].replace("import CryptoKit", "")
+        selection = (ROOT / "RepoPocket/PhotoLibrarySelection.swift").read_text(encoding="utf-8")
         harness = r"""
 func exercise() throws {
     var first: UploadStaging? = UploadStaging()
@@ -34,7 +37,8 @@ try exercise()
 """
         with tempfile.TemporaryDirectory() as directory:
             main = Path(directory) / "main.swift"
-            main.write_text("import Foundation\nprotocol ObservableObject {}\n" + staging + harness, encoding="utf-8")
+            main.write_text("import Foundation\nprotocol ObservableObject {}\nstruct AppError: Error { let text: String }\n" +
+                            rules + selection + staging + harness, encoding="utf-8")
             subprocess.run(["swift", str(main)], check=True)
 
     def test_real_pending_item_inheritance_and_conflicts(self):

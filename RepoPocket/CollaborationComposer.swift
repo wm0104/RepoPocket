@@ -8,19 +8,18 @@ struct CollaborationComposer: View {
     let completed: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var title = ""
-    @State private var text = ""
+    @StateObject private var draft = CollaborationPhotoDraft()
     @State private var preview = false
     @State private var confirming = false
-    @State private var busy = false
-    @State private var error = ""
+    @State private var pickingPhotos = false
+    @State private var photoResult: Result<PhotoLibrarySelection?, Error>?
     private var action: CommunityMutation { number.map { .comment($0) } ?? .createIssue }
     private var submittedText: String {
-        guard let replyContext, let number else { return text }
-        return (try? replyContext.submission(text, repo: repo, number: number)) ?? ""
+        guard let replyContext, let number else { return draft.text }
+        return (try? replyContext.submission(draft.text, repo: repo, number: number)) ?? ""
     }
     private var valid: Bool {
-        CollaborationDraftRules.hasContent(number: number, title: title, text: text) &&
-        (try? CommunityMutationRules.request(action, title: title, text: submittedText)) != nil
+        (try? draft.submission(repo: repo, number: number, title: title, replyContext: replyContext, reservingPhotos: true)) != nil
     }
     var body: some View {
         AppNavigationStack {
@@ -31,34 +30,71 @@ struct CollaborationComposer: View {
                         if let replyContext {
                             SoftGroupRow("reply-target") { ReplyQuoteView(context: replyContext) }
                         }
-                        if number == nil { SoftGroupRow("title") { TextField("议题标题", text: $title).disabled(busy) } }
-                        SoftGroupRow("body") { TextEditor(text: $text).frame(minHeight: 220).disabled(busy).accessibilityLabel("Markdown 正文") }
+                        if number == nil { SoftGroupRow("title") { TextField("议题标题", text: $title).disabled(draft.busy) } }
+                        SoftGroupRow("body") { TextEditor(text: $draft.text).frame(minHeight: 220).disabled(draft.busy).accessibilityLabel("Markdown 正文") }
+                        SoftGroupRow("choose-photos") {
+                            Button { pickingPhotos = true } label: { Label("选择照片", systemImage: "photo.on.rectangle") }
+                                .disabled(draft.busy || !draft.canChoosePhotos || !api.isCurrentSession)
+                                .accessibilityIdentifier("comment-choose-photos")
+                        }
+                        SoftGroupRow("photo-access") {
+                            Text(draft.accessReason).font(.caption).foregroundStyle(.secondary)
+                            if !draft.canChoosePhotos {
+                                Button("重新检查照片权限") { Task { await draft.checkAccess(api: api, repo: repo) } }.disabled(draft.busy)
+                            }
+                        }
+                        for photo in draft.photos {
+                            SoftGroupRow("photo-" + photo.id.uuidString) {
+                                HStack {
+                                    Label(photo.file.lastPathComponent, systemImage: "photo")
+                                    Spacer()
+                                    Button("移除", role: .destructive) { draft.remove(photo.id) }.disabled(draft.busy)
+                                        .accessibilityLabel("移除照片 " + photo.file.lastPathComponent)
+                                }
+                            }
+                        }
+                        if !draft.photos.isEmpty, !valid {
+                            SoftGroupRow("photo-budget") { Text("请检查标题和正文长度；照片链接与引用也计入 60 KB 正文上限。").font(.caption).foregroundStyle(.secondary) }
+                        }
                         SoftGroupRow("preview-toggle") { Toggle("预览 Markdown", isOn: $preview) }
                         if preview { SoftGroupRow("preview") { CommunityMarkdown(text: submittedText, api: api) } }
-                        if !error.isEmpty { SoftGroupRow("error") { Text(error).foregroundStyle(.red) } }
-                        if busy { SoftGroupRow("busy") { ProgressView("提交中…") } }
+                        if !draft.error.isEmpty { SoftGroupRow("error") { Text(draft.error).foregroundStyle(.red) } }
+                        if draft.busy { SoftGroupRow("busy") { ProgressView(draft.progress) } }
                     }
                 }
             }.navigationTitle(number == nil ? "新建议题" : (replyContext.map { "回复 " + $0.author } ?? "发表评论"))
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
-                ToolbarItem(placement: .confirmationAction) { Button("发送") { confirming = true }.disabled(!valid || busy || !api.isCurrentSession) }
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { draft.cancel(); dismiss() }.disabled(draft.busy) }
+                ToolbarItem(placement: .confirmationAction) { Button("发送") { confirming = true }.disabled(!valid || draft.busy || !api.isCurrentSession) }
             }
             .confirmationDialog("确认发送到 \(repo)？", isPresented: $confirming, titleVisibility: .visible) {
-                Button("确认发送") { Task { await submit() } }; Button("取消", role: .cancel) {}
+                Button("确认发送") { submit() }; Button("取消", role: .cancel) {}
             }
-        }.interactiveDismissDisabled(busy)
-    }
-    private func submit() async {
-        guard !busy, valid, api.isCurrentSession else { return }
-        busy = true; error = ""; defer { busy = false }
-        do {
-            _ = try await api.communityMutate(repo, action: action, title: title, text: submittedText)
-            try Task.checkCancellation(); guard api.isCurrentSession else { return }
-            completed(); dismiss()
-        } catch {
-            if api.isCurrentSession, !RefreshFailure.isCancellation(error) { self.error = error.localizedDescription + "\n未收到成功确认时，请先刷新讨论核实，再决定是否重试。" }
+        }.interactiveDismissDisabled(draft.busy)
+        .task { await draft.checkAccess(api: api, repo: repo) }
+        .sheet(isPresented: $pickingPhotos, onDismiss: {
+            let result = photoResult; photoResult = nil
+            guard api.isCurrentSession else { return }
+            switch result {
+            case .success(let selection): if let selection { draft.prepare(selection, api: api) }
+            case .failure(let error): draft.selectionFailed(error)
+            case nil: break
+            }
+        }) {
+            PhotoLibraryPicker(isValid: { api.isCurrentSession }) { result in photoResult = result; pickingPhotos = false }
         }
+        .onDisappear { draft.cancel() }
+        .onReceive(NotificationCenter.default.publisher(for: .githubAccountChanged)) { _ in
+            pickingPhotos = false; photoResult = nil; draft.cancel()
+        }
+    }
+    private func submit() {
+        guard valid, api.isCurrentSession else { return }
+        draft.send(api: api, repo: repo, number: number, title: title, replyContext: replyContext, send: { submittedText in
+            _ = try await api.communityMutate(repo, action: action, title: title, text: submittedText)
+        }, completed: {
+            completed(); dismiss()
+        })
     }
 }
 

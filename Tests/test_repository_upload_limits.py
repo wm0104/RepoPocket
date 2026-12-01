@@ -34,8 +34,16 @@ class RepositoryUploadLimits(unittest.TestCase):
         self.assertGreaterEqual(queue.count('try addingUploadBytes(item.size, to: totalBytes)'), 2)
 
     def test_all_ordinary_entry_points_use_shared_rules(self):
-        for name in ['RepoQueue.swift', 'GitHub.swift', 'UploadView.swift', 'WorkspaceRemote.swift']:
-            text = source(name)
+        api = source('GitHub.swift')
+        ordinary_uploads = '\n'.join(function(api, start, end) for start, end in [
+            ('func commit(_ repo:', 'func delete('),
+            ('private func uploadGitBlobFile(', 'func history('),
+            ('func commitWorkspace(', 'func commitQueue('),
+            ('func commitQueue(', 'func identify('),
+        ])
+        entry_points = {name: source(name) for name in ['RepoQueue.swift', 'UploadView.swift', 'WorkspaceRemote.swift']}
+        entry_points['GitHub.swift'] = ordinary_uploads
+        for name, text in entry_points.items():
             self.assertNotRegex(text, r'10 \* 1024 \* 1024|10 MiB|50 MiB')
             self.assertIn('RepoQueue' if name != 'RepoQueue.swift' else '小于 100 MiB', text)
         ui = source('UploadView.swift')
