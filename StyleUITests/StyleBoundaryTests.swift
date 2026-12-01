@@ -1312,8 +1312,14 @@ final class StyleBoundaryTests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: choose)], timeout: 15), .completed)
         choose.tap()
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == false"), object: choose)], timeout: 15), .completed)
-        let nativeCancel = app.buttons.matching(NSPredicate(format: "(label == %@ OR label == %@) AND hittable == true", "取消", "Cancel")).firstMatch
-        XCTAssertTrue(nativeCancel.waitForExistence(timeout: 15), app.debugDescription)
+        let cancelButtons = app.buttons.matching(NSPredicate(format: "label == %@ OR label == %@", "取消", "Cancel"))
+        let cancelReady = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            cancelButtons.allElementsBoundByIndex.contains { $0.isHittable }
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [cancelReady], timeout: 15), .completed, app.debugDescription)
+        guard let nativeCancel = cancelButtons.allElementsBoundByIndex.first(where: { $0.isHittable }) else {
+            XCTFail(app.debugDescription); return
+        }
         keepScreenshot(app, name: "comment-system-photo-library")
         nativeCancel.tap()
         XCTAssertTrue(editor.waitForExistence(timeout: 10))
