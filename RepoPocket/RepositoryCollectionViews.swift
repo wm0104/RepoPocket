@@ -466,7 +466,7 @@ private struct StarListRepositoryPicker: View {
             if !notice.isEmpty {
                 Text(notice).font(.caption)
                     .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(.regularMaterial, in: Capsule())
+                    .appFloatingGlass(Capsule())
                     .padding(8).allowsHitTesting(false)
                     .accessibilityIdentifier("star-list-add-notice")
             }

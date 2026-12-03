@@ -14,13 +14,13 @@ assert '.overlay(alignment: .bottom)' in style
 assert 'separatorInset: CGFloat = 20' in style
 assert 'if !bottom {' in style
 assert 'GitHubAvatar(url: avatarURL, size: 24)' in card
-assert 'cornerRadius: radius, style: .continuous' in style and 'let radius: CGFloat = 10' in style
+assert 'cornerRadius: radius, style: .continuous' in style and 'let radius = AppSurfaceMetrics.groupRadius' in style
 assert 'listRowBackground(' in style and 'SoftGroupShape' in style and '.secondarySystemGroupedBackground' in style
 # Only the decoration is clipped; never clip the interactive List or its content.
 list_style, quota_style = style.split('struct QuotaScrollStack', 1)
 assert list_style.count('.clipShape(') == 1
 assert quota_style.count('.clipShape(') == 1
-assert '.clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))' in quota_style
+assert '.clipShape(RoundedRectangle(cornerRadius: AppSurfaceMetrics.cardRadius, style: .continuous))' in quota_style
 assert 'static let defaultValue = SoftGroupPresentation.list' in list_style
 assert '.appearance()' not in style and '.blur(' not in style
 for text in [ui, upload]:
@@ -553,7 +553,7 @@ for file in ['WorkspaceSelectionUI.swift', 'GitHub.swift', 'RepositoryUI.swift',
             current = current[:begin] + old_github[old_begin:old_end] + current[end:]
     if file == 'WorkspaceSelectionUI.swift':
         # Only the approved card radius changes; the remaining shape/layout stay exact.
-        expected = baseline(file).replace('let radius: CGFloat = 22', 'let radius: CGFloat = 10')
+        expected = baseline(file).replace('let radius: CGFloat = 22', 'let radius = AppSurfaceMetrics.groupRadius')
         assert current.split('struct AdaptiveWorkspaceLayout:', 1)[1].split('extension View {\n    ///')[0] == expected.split('struct AdaptiveWorkspaceLayout:', 1)[1].split('extension View {\n    ///')[0]
     elif file == 'RepositoryUI.swift':
         # Approved star/fork navigation changes only this rendering block.

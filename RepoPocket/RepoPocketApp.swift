@@ -243,7 +243,7 @@ struct RepositoriesView: View {
                                 .font(.footnote).foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
                             Button("添加账号") { accountPresentation.showing = true }
-                                .buttonStyle(.borderedProminent)
+                                .appProminentAction()
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 16)

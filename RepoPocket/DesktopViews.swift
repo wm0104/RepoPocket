@@ -202,9 +202,13 @@ struct BranchPickerView: View {
                 Button("删除远端分支", role: .destructive) { deletion = Task { await remove(target) } }
                 Button("取消", role: .cancel) { deleting = nil }
             } message: { target in
-                Text(repo + "\n" + target.name + " @ " + String((target.commit?.sha ?? "").prefix(7)) + "\n这会删除 GitHub 上的分支，不是本地跟踪记录。请先确认该分支的提交已保留或合并；本地文件不会删除。")
+                Text(deleteBranchMessage(target))
             }
         }
+    }
+    private func deleteBranchMessage(_ target: DesktopBranch) -> String {
+        let sha = String((target.commit?.sha ?? "").prefix(7))
+        return repo + "\n" + target.name + " @ " + sha + "\n这会删除 GitHub 上的分支，不是本地跟踪记录。请先确认该分支的提交已保留或合并；本地文件不会删除。"
     }
     private var switcherSection: some View {
         SoftGroupRows(bottom: !(canWrite && api.isCurrentSession) && deletionMessage.isEmpty && !busy) {

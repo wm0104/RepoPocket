@@ -18,7 +18,7 @@ struct SoftGroupShape: Shape {
     var top: Bool
     var bottom: Bool
     func path(in rect: CGRect) -> Path {
-        let radius: CGFloat = 10
+        let radius = AppSurfaceMetrics.groupRadius
         let extended = CGRect(x: rect.minX, y: rect.minY - (top ? 0 : radius),
                               width: rect.width, height: rect.height + (top ? 0 : radius) + (bottom ? 0 : radius))
         return RoundedRectangle(cornerRadius: radius, style: .continuous).path(in: extended)
@@ -261,7 +261,7 @@ struct QuotaCard<Content: View>: View {
             .environment(\.softGroupPresentation, .list)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color(uiColor: .secondarySystemGroupedBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: AppSurfaceMetrics.cardRadius, style: .continuous))
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier(accessibilityID)
     }

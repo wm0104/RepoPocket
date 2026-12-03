@@ -185,3 +185,63 @@ private struct AppLegacyScrollConfiguration: UIViewRepresentable {
         }
     }
 }
+
+// MARK: - Liquid Glass (iOS 26 and later)
+
+/// iOS 26 draws its chrome with liquid glass and groups content on a 22pt corner.
+/// Both checks matter: an older toolchain has no glass API, iOS 15–18 keeps the original layout.
+enum AppGlass {
+    static let isAvailable: Bool = {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) { return true }
+        #endif
+        return false
+    }()
+}
+
+/// Corner radius of the running system's grouped surfaces: 10/14 before iOS 26, 22 from it.
+enum AppSurfaceMetrics {
+    static let groupRadius: CGFloat = AppGlass.isAvailable ? 22 : 10
+    static let cardRadius: CGFloat = AppGlass.isAvailable ? 22 : 14
+}
+
+extension View {
+    /// Floating pill above scrolling content: glass on iOS 26, material before.
+    @ViewBuilder func appFloatingGlass<S: Shape>(_ shape: S) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular, in: shape)
+        } else {
+            self.background(.regularMaterial, in: shape)
+        }
+        #else
+        self.background(.regularMaterial, in: shape)
+        #endif
+    }
+
+    /// Icon tile inside a row: glass on iOS 26, material before.
+    @ViewBuilder func appTiledGlass<S: Shape>(_ shape: S) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular, in: shape)
+        } else {
+            self.background(.thinMaterial, in: shape)
+        }
+        #else
+        self.background(.thinMaterial, in: shape)
+        #endif
+    }
+
+    /// Page's primary action: glass capsule on iOS 26, tinted capsule before.
+    @ViewBuilder func appProminentAction() -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            self.buttonStyle(.glassProminent)
+        } else {
+            self.buttonStyle(.borderedProminent)
+        }
+        #else
+        self.buttonStyle(.borderedProminent)
+        #endif
+    }
+}
