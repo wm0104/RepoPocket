@@ -4,8 +4,10 @@ import Foundation
 final class LocalGitImportSources {
     let urls: [URL]
     private let scoped: [URL]
-    init(_ urls: [URL]) {
+    private let owner: AnyObject?
+    init(_ urls: [URL], retaining owner: AnyObject? = nil) {
         self.urls = urls
+        self.owner = owner
         scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
     }
     deinit { for url in scoped { url.stopAccessingSecurityScopedResource() } }

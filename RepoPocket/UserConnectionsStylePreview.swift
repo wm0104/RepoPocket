@@ -62,7 +62,7 @@ private final class ConnectionsPreviewProtocol: URLProtocol {
     private static var socialURLs = ["https://t.me/fixture_owner"]
     static let editorSource = (1...79).map { "# Fixture line \($0)" }.joined(separator: "\n") + "\nEND_MARKER"
     static var editorEntry: Entry {
-        Entry(name: "editor.py", path: "editor.py", type: "file", sha: "fixture-editor-sha", size: editorSource.utf8.count,
+        Entry(name: "editor.py", path: "editor.py", type: "file", sha: String(repeating: "e", count: 40), size: editorSource.utf8.count,
               download_url: nil, content: Data(editorSource.utf8).base64EncodedString(), encoding: "base64")
     }
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -85,7 +85,9 @@ private final class ConnectionsPreviewProtocol: URLProtocol {
             let routes = [
                 "/repos/fixture-owner/sample": metadata,
                 "/repos/fixture-upstream/origin/branches": #"[{"name":"develop","commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},{"name":"z-last","commit":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}]"#,
-                "/repos/fixture-owner/sample/compare/main...fixture-upstream:develop": compareJSON
+                "/repos/fixture-owner/sample/git/ref/heads/main": #"{"object":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#,
+                "/repos/fixture-upstream/origin/git/ref/heads/develop": #"{"object":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#,
+                "/repos/fixture-owner/sample/compare/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb...aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": compareJSON
             ]
             if let payload = routes[path] {
                 let failure = path.contains("/compare/") && ProcessInfo.processInfo.arguments.contains("-upstream-preview-failure")
@@ -106,7 +108,7 @@ private final class ConnectionsPreviewProtocol: URLProtocol {
             let pathCommits = ["Sources": String(repeating: "b", count: 40),
                                "Sources/Feature": String(repeating: "c", count: 40),
                                "Sources/Feature/editor.py": String(repeating: "d", count: 40)]
-            let file: [String: Any] = ["name": "editor.py", "path": "Sources/Feature/editor.py", "type": "file", "sha": "file-sha",
+            let file: [String: Any] = ["name": "editor.py", "path": "Sources/Feature/editor.py", "type": "file", "sha": String(repeating: "f", count: 40),
                                       "size": Self.editorSource.utf8.count, "content": Data(Self.editorSource.utf8).base64EncodedString(), "encoding": "base64"]
             var code = 403, payload: Any = ["message": "Unexpected branch search fixture request"]
             if authenticated, request.httpMethod == "POST", path == "/graphql", query.isEmpty,
@@ -132,7 +134,7 @@ private final class ConnectionsPreviewProtocol: URLProtocol {
                     code = 200; payload = ["truncated": false, "tree": [
                         ["path": "Sources", "mode": "040000", "type": "tree", "sha": "sources-sha"],
                         ["path": "Sources/Feature", "mode": "040000", "type": "tree", "sha": "feature-sha"],
-                        ["path": "Sources/Feature/editor.py", "mode": "100644", "type": "blob", "sha": "file-sha", "size": Self.editorSource.utf8.count]
+                        ["path": "Sources/Feature/editor.py", "mode": "100644", "type": "blob", "sha": String(repeating: "f", count: 40), "size": Self.editorSource.utf8.count]
                     ]]
                 } else if path.hasPrefix("/repos/fixture-owner/sample/commits/"),
                         query.count == 2, query.contains(URLQueryItem(name: "per_page", value: "100")), query.contains(URLQueryItem(name: "page", value: "1")),
@@ -157,7 +159,7 @@ private final class ConnectionsPreviewProtocol: URLProtocol {
             var code = 403, payload: [String: Any] = ["message": "Unexpected editor fixture request"]
             if allowed, path == "/repos/fixture-owner/sample/contents/editor.py",
                query.count == 1, query.first?.name == "ref", query.first?.value == "main" {
-                payload = ["name": "editor.py", "path": "editor.py", "type": "file", "sha": "fixture-editor-sha",
+                payload = ["name": "editor.py", "path": "editor.py", "type": "file", "sha": String(repeating: "e", count: 40),
                            "size": Self.editorSource.utf8.count, "content": Data(Self.editorSource.utf8).base64EncodedString(), "encoding": "base64"]
                 code = 200
             } else if allowed, path == "/repos/fixture-owner/sample", query.isEmpty {
@@ -310,7 +312,10 @@ private final class ConnectionsPreviewProtocol: URLProtocol {
         client?.urlProtocolDidFinishLoading(self)
     }
     private static let issue = #"{"id":601,"number":4,"title":"Add English support","state":"open","html_url":"https://github.com/fixture-owner/sample/issues/4","body":"Issue fixture body","comments":2,"updated_at":"2026-10-19T00:00:00Z","user":{"login":"fixture-follower"}}"#
-    static let repository = #"{"id":504,"name":"sample","full_name":"fixture-owner/sample","default_branch":"main","owner":{"id":401,"login":"fixture-owner"},"html_url":"https://github.com/fixture-owner/sample","permissions":{"push":false}}"#
+    static var repository: String {
+        let push = ProcessInfo.processInfo.arguments.contains("-comment-photos-writable-preview")
+        return #"{"id":504,"name":"sample","full_name":"fixture-owner/sample","default_branch":"main","owner":{"id":401,"login":"fixture-owner"},"html_url":"https://github.com/fixture-owner/sample","permissions":{"push":\#(push)}}"#
+    }
     private static func body(_ request: URLRequest) -> Data? {
         if let data = request.httpBody { return data }
         guard let stream = request.httpBodyStream else { return nil }

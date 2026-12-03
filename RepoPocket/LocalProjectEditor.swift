@@ -211,6 +211,7 @@ struct LocalProjectFilesView: View {
         switch action {
         case .newFile, .newFolder: newFolder = action == .newFolder; newName = ""; showCreate = true
         case .importFiles: importer.picker = WorkspaceImportRequest(kind: .files)
+        case .importPhotos: importer.pickingPhotos = true
         case .importFolder: importer.picker = WorkspaceImportRequest(kind: .folder)
         }
     }

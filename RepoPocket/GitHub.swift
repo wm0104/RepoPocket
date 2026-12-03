@@ -100,6 +100,7 @@ struct Repository: Codable, Identifiable {
     let source: RepositoryReference?
     struct Permissions: Codable { let admin: Bool?; let push: Bool? }
     let permissions: Permissions?
+    var node_id: String? = nil
 }
 struct Entry: Codable, Identifiable {
     var id: String { path }
@@ -569,9 +570,7 @@ final class GitHub: ObservableObject {
         }
         _ = try await data(Self.repoPath(repo) + "/git/refs", method: "POST", object: ["ref": "refs/heads/" + name, "sha": expectedHead])
     }
-    /// Local-facing rename becomes create-then-delete on GitHub: commits exist under the
-    /// new ref before the old one disappears, and nothing is force-moved.
-    func renameBranch(_ repo: String, name: String, to newName: String, expectedHead: String, current: String) async throws {
+    func renameBranch(_ repo: String, name: String, to newName: String, expectedHead: String) async throws -> DesktopBranch {
         try ensureActiveAccount(); try Task.checkCancellation()
         guard DesktopRules.validBranch(newName), newName != name,
               expectedHead.count == 40, expectedHead.allSatisfy({ $0.isHexDigit }) else {
@@ -585,17 +584,17 @@ final class GitHub: ObservableObject {
         let target = try await decoded(DesktopBranch.self, Self.repoPath(repo) + "/branches/" + Self.component(name))
         guard target.name == name, target.protected == false else { throw AppError(text: "此分支受保护或保护状态未知，不能重命名。") }
         guard target.commit?.sha == expectedHead else { throw AppError(text: "分支已新增提交或发生变化，请刷新列表后重新确认；未做修改。") }
-        // 404 means the name is free; any other failure still surfaces from the POST below.
-        if (try? await decoded(DesktopBranch.self, Self.repoPath(repo) + "/branches/" + Self.component(newName)))?.name == newName {
-            throw AppError(text: "同名远端分支已存在，未做修改。")
-        }
         try ensureActiveAccount(); try Task.checkCancellation()
-        _ = try await data(Self.repoPath(repo) + "/git/refs", method: "POST", object: ["ref": "refs/heads/" + newName, "sha": expectedHead])
-        do { try await deleteBranch(repo, name: name, expectedHead: expectedHead, current: current) }
-        catch {
-            if RefreshFailure.isCancellation(error) { throw error }
-            throw AppError(text: "已创建新分支 " + newName + "，但删除旧分支失败；两个分支都保留，请刷新核实后手动处理。\n" + error.localizedDescription)
-        }
+        let r = try request(url(Self.repoPath(repo) + "/branches/" + Self.component(name) + "/rename"),
+                            method: "POST", body: JSONSerialization.data(withJSONObject: ["new_name": newName]))
+        let result: (Data, URLResponse)
+        do { result = try await session.data(for: r, delegate: OfficialUpdateRedirectPolicy()) }
+        catch { throw AppError(text: "重命名结果未知，请刷新分支列表核实。\n" + error.localizedDescription) }
+        try check(result.0, result.1, operation: "重命名 GitHub 远端分支")
+        guard (result.1 as? HTTPURLResponse)?.statusCode == 201,
+              let renamed = try? JSONDecoder().decode(DesktopBranch.self, from: result.0),
+              renamed.name == newName else { throw AppError(text: "尚未确认新分支名称，请刷新核实。") }
+        return renamed
     }
     func deleteBranch(_ repo: String, name: String, expectedHead: String, current: String) async throws {
         try ensureActiveAccount(); try Task.checkCancellation()
@@ -610,17 +609,37 @@ final class GitHub: ObservableObject {
         guard target.name == name, target.protected == false else { throw AppError(text: "此分支受保护或保护状态未知，不能删除。") }
         guard target.commit?.sha == expectedHead else { throw AppError(text: "分支已新增提交或发生变化，请刷新列表后重新确认；未执行删除。") }
         try ensureActiveAccount(); try Task.checkCancellation()
-        // GitHub DELETE has no expected-SHA precondition; this check is not an atomic compare-and-delete.
-        let r = try request(url(Self.repoPath(repo) + "/git/refs/heads/" + Self.filePath(name)), method: "DELETE")
+        guard let repositoryID = info.node_id else { throw AppError(text: "缺少仓库标识，未删除分支。") }
+        try await compareAndUpdateBranch(repositoryID: repositoryID, branch: name, before: expectedHead,
+                                         after: String(repeating: "0", count: 40), operation: "删除 GitHub 远端分支")
+    }
+    private func compareAndUpdateBranch(repositoryID: String, branch: String, before: String, after: String, operation: String) async throws {
+        let mutation = "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }"
+        let identifier = UUID().uuidString
+        let input: [String: Any] = ["repositoryId": repositoryID, "clientMutationId": identifier, "refUpdates": [[
+            "name": "refs/heads/" + branch, "beforeOid": before, "afterOid": after, "force": false
+        ]]]
+        let r = try request(url("/graphql"), method: "POST", body: JSONSerialization.data(withJSONObject: ["query": mutation, "variables": ["input": input]]))
+        try Task.checkCancellation()
         let result: (Data, URLResponse)
         do { result = try await session.data(for: r, delegate: OfficialUpdateRedirectPolicy()) }
-        catch { throw AppError(text: "删除请求结果未知，请刷新分支列表核实，勿直接重试。\n" + error.localizedDescription) }
-        try check(result.0, result.1, operation: "删除 GitHub 远端分支")
-        guard (result.1 as? HTTPURLResponse)?.statusCode == 204 else {
-            throw AppError(text: "未收到 GitHub 删除成功确认（204），请刷新核实。")
+        catch { throw AppError(text: operation + "结果未知，请刷新核实。\n" + error.localizedDescription) }
+        try check(result.0, result.1, operation: operation)
+        struct Envelope: Decodable {
+            struct Payload: Decodable {
+                struct Update: Decodable { let clientMutationId: String }
+                let updateRefs: Update?
+            }
+            let data: Payload?
+            let errors: [GitHubMessage]?
+        }
+        let reply = try JSONDecoder().decode(Envelope.self, from: result.0)
+        if let failure = reply.errors?.first { throw AppError(text: failure.message) }
+        guard (result.1 as? HTTPURLResponse)?.statusCode == 200, reply.data?.updateRefs?.clientMutationId == identifier else {
+            throw AppError(text: operation + "尚未收到成功确认，请刷新核实。")
         }
     }
-    func fetchWorkspace(_ repo: String, branch: String, revision: String = "") async throws -> (WorkspaceBinding, URL) {
+    func fetchWorkspace(_ repo: String, branch: String, revision: String = "", progress: ((ReleaseDownloadProgress) -> Void)? = nil) async throws -> (WorkspaceBinding, URL) {
         let repo = try RepositoryInput.parse(repo)
         let branch = try await resolvedBranch(repo, branch: branch)
         let endpoint = try Self.repoPath(repo)
@@ -633,6 +652,16 @@ final class GitHub: ObservableObject {
         try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
         do {
             var total = 0
+            var received: Int64 = 0
+            let blobs = tree.tree.filter { $0.type == "blob" }
+            let sizes = blobs.compactMap(\.size)
+            try Task.checkCancellation(); try ensureActiveAccount()
+            guard sizes.count == blobs.count, sizes.allSatisfy({ $0 >= 0 && $0 <= 100 * 1024 * 1024 }),
+                  sizes.reduce(Int64(0), { $0 + Int64($1) }) <= 1024 * 1024 * 1024 else {
+                throw AppError(text: "远端文件大小无效、缺失或超出下载限制")
+            }
+            let expected = sizes.reduce(Int64(0)) { $0 + Int64($1) }
+            progress?(ReleaseDownloadProgress(received: 0, total: expected))
             var seen = Set<String>()
             for item in tree.tree {
                 _ = try Self.filePath(item.path)
@@ -653,7 +682,10 @@ final class GitHub: ObservableObject {
                 var r = try request(url(endpoint + "/git/blobs/" + Self.component(item.sha)))
                 r.setValue("application/vnd.github.raw+json", forHTTPHeaderField: "Accept")
                 r.timeoutInterval = 180
-                let tmp = try await downloadBlob(r, path: item.path)
+                let completedBytes = received
+                let tmp = try await downloadBlob(r, path: item.path) { value in
+                    progress?(ReleaseDownloadProgress(received: completedBytes + value.received, total: expected))
+                }
                 defer { try? FileManager.default.removeItem(at: tmp) }
                 let expectedSHA256 = try await Task.detached(priority: .userInitiated) {
                     let handle = try FileHandle(forReadingFrom: tmp)
@@ -664,19 +696,22 @@ final class GitHub: ObservableObject {
                 }.value
                 try FileManager.default.moveItem(at: tmp, to: target)
                 guard try LocalStore.snapshotFileSHA256(target) == expectedSHA256 else { throw AppError(text: "磁盘 SHA256 校验失败：" + item.path) }
+                try Task.checkCancellation(); try ensureActiveAccount()
+                received += Int64(size)
+                progress?(ReleaseDownloadProgress(received: received, total: expected))
             }
             let snapshot = try LocalStore.snapshot(stage)
             let binding = WorkspaceBinding(repo: repo, branch: branch, head: head, tree: commit.tree.sha, modes: Dictionary(uniqueKeysWithValues: tree.tree.filter { $0.type == "blob" }.map { ($0.path, $0.mode) }), snapshot: snapshot, remoteAuthorDate: commit.author?.date, remoteCommitterDate: commit.committer?.date, lastChecked: Date())
             return (binding, stage)
         } catch { try? FileManager.default.removeItem(at: stage); throw error }
     }
-    func downloadWorkspace(repo: String, branch: String) async throws -> URL {
-        let (binding, stage) = try await fetchWorkspace(repo, branch: branch)
+    func downloadWorkspace(repo: String, branch: String, progress: ((ReleaseDownloadProgress) -> Void)? = nil) async throws -> URL {
+        let (binding, stage) = try await fetchWorkspace(repo, branch: branch, progress: progress)
         defer { try? FileManager.default.removeItem(at: stage) }
         let folder = try LocalStore.importFolder(stage, name: binding.repo.replacingOccurrences(of: "/", with: "-") + "-" + binding.branch + "-" + (binding.remoteCommitterDate.map { ISO8601DateFormatter().string(from: $0) } ?? String(binding.head.prefix(8))))
         var downloadedBinding = binding
         downloadedBinding.lastPulled = Date()
-        do { try LocalStore.saveBinding(downloadedBinding, folder: folder) }
+        do { try Task.checkCancellation(); try ensureActiveAccount(); try LocalStore.saveBinding(downloadedBinding, folder: folder); try Task.checkCancellation(); try ensureActiveAccount() }
         catch { try? FileManager.default.removeItem(at: folder); throw error }
         return folder
     }
@@ -688,15 +723,11 @@ final class GitHub: ObservableObject {
     func workspaceHead(_ repo: String, branch: String) async throws -> String {
         try await decoded(GitReference.self, Self.repoPath(repo) + "/git/ref/heads/" + Self.filePath(branch)).object.sha
     }
-    func uploadDestinationTree(_ repo: String, head: String) async throws -> (files: [String: String], directories: Set<String>) {
+    func uploadDestinationTree(_ repo: String, head: String) async throws -> UploadPathIndex {
         let endpoint = try Self.repoPath(repo)
         let commit = try await decoded(GitCommitInfo.self, endpoint + "/git/commits/" + Self.component(head))
         let tree = try await decoded(GitTreeInfo.self, endpoint + "/git/trees/" + Self.component(commit.tree.sha), query: [.init(name: "recursive", value: "1")])
-        guard !tree.truncated, tree.tree.count <= 20000,
-              tree.tree.allSatisfy({ $0.type == "tree" || ($0.type == "blob" && ["100644", "100755"].contains($0.mode)) }) else { throw AppError(text: "不安全或截断的远端树，未绑定上传目标") }
-        let files = Dictionary(uniqueKeysWithValues: tree.tree.filter { $0.type == "blob" }.map { ($0.path, $0.sha) })
-        let directories = Set(tree.tree.filter { $0.type == "tree" }.map(\.path))
-        return (files, directories)
+        return try await Task.detached(priority: .userInitiated) { try tree.uploadIndex() }.value
     }
     func associateWorkspace(_ folder: URL, repo: String, branch: String, revision: String = "") async throws -> WorkspaceBinding {
         let repo = try RepositoryInput.parse(repo)
@@ -706,7 +737,7 @@ final class GitHub: ObservableObject {
         if selected.isEmpty { head = try await workspaceHead(repo, branch: branch) }
         else {
             guard WorkspaceBaselineRules.validRevision(selected) else { throw AppError(text: "历史提交请输入 ZIP 对应的 7–40 位十六进制 commit SHA，不要输入分支名") }
-            let commit = try await decoded(GitCommitInfo.self, Self.repoPath(repo) + "/commits/" + Self.component(selected))
+            let commit = try await decoded(GitObject.self, Self.repoPath(repo) + "/commits/" + Self.component(selected))
             head = commit.sha
             let comparison = try await decoded(WorkspaceComparison.self, Self.repoPath(repo) + "/compare/" + Self.component(head) + "..." + Self.component(branch))
             guard ["ahead", "identical"].contains(comparison.status) else { throw AppError(text: "选择的历史提交不是目标分支的祖先，请确认 ZIP 来源和分支") }
@@ -723,12 +754,17 @@ final class GitHub: ObservableObject {
         try LocalStore.saveBinding(verified, folder: folder)
         return verified
     }
-    private func downloadBlob(_ request: URLRequest, path: String) async throws -> URL {
+    private func downloadBlob(_ request: URLRequest, path: String, progress: ((ReleaseDownloadProgress) -> Void)? = nil) async throws -> URL {
         for attempt in 0..<3 {
             do {
-                let (tmp, response) = try await session.download(for: request)
+                let transfer = ReleaseAssetDownloadDelegate(update: { [weak self] value in
+                    guard let self, self.isCurrentSession else { return }
+                    progress?(value)
+                }, policy: GitHubAPIRedirectPolicy(), deliverOnMainActor: true)
+                defer { transfer.stop() }
+                let (tmp, response) = try await transfer.download(using: session, request: request)
                 do {
-                    try ensureActiveAccount()
+                    try Task.checkCancellation(); try ensureActiveAccount()
                     let body = (response as? HTTPURLResponse)?.statusCode == 200 ? Data() : ((try? Data(contentsOf: tmp, options: .mappedIfSafe)) ?? Data())
                     // Only read API error text; successful binary remains untouched on disk.
                     try check((response as? HTTPURLResponse)?.statusCode == 200 ? Data() : Data(body.prefix(8192)), response, operation: "下载 " + path)
@@ -799,9 +835,12 @@ final class GitHub: ObservableObject {
         let head = try await workspaceHead(repo, branch: branch)
         let commit = try await decoded(GitCommitInfo.self, endpoint + "/git/commits/" + Self.component(head))
         let tree = try await decoded(GitTreeInfo.self, endpoint + "/git/trees/" + Self.component(commit.tree.sha), query: [.init(name: "recursive", value: "1")])
-        guard !tree.truncated, tree.tree.count <= 20000, tree.tree.allSatisfy({ $0.type == "tree" || ($0.type == "blob" && ["100644", "100755"].contains($0.mode)) }) else { throw AppError(text: "不安全或截断的远端树") }
-        let files = Dictionary(uniqueKeysWithValues: tree.tree.filter { $0.type == "blob" }.map { ($0.path, $0.sha) })
-        try RepoQueue.validate(items, head: head, files: files, directories: Set(tree.tree.filter { $0.type == "tree" }.map(\.path)))
+        let index = try await Task.detached(priority: .userInitiated) {
+            let index = try tree.uploadIndex()
+            try RepoQueue.validate(items, head: head, index: index)
+            return index
+        }.value
+        try Task.checkCancellation()
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppError(text: "请填写提交说明") }
         guard try await workspaceHead(repo, branch: branch) == head else { throw AppError(text: "远端分支已变化，请重新加载后再提交。") }
         var preparedItems: [(PendingRepoItem, URL?, Int64)] = []
@@ -815,11 +854,10 @@ final class GitHub: ObservableObject {
             } else { preparedItems.append((item, nil, 0)) }
         }
         var entries: [[String: Any]] = []
-        let modes = Dictionary(uniqueKeysWithValues: tree.tree.filter { $0.type == "blob" }.map { ($0.path, $0.mode) })
         for (item, file, size) in preparedItems {
             guard let path = item.path else { throw AppError(text: "请选择每项的仓库目标。") }
             _ = try Self.filePath(path)
-            let mode = modes[path] ?? "100644"
+            let mode = index.fileMode(at: path) ?? "100644"
             if let file {
                 let blob = try await uploadGitBlobFile(file, path: endpoint + "/git/blobs", maximumBytes: RepoQueue.maximumFileBytes, expectedSize: size)
                 entries += RepoQueue.treeEntries([(path, blob.sha, mode)])
@@ -856,7 +894,7 @@ final class GitHub: ObservableObject {
         AccountStore.updateAuthorization(accountID, scopes: oauthScopes, profileWriteAccess: allowed)
         profileWriteAuthorization = allowed
     }
-    func addAccount(token: String, expectedAccountID: String? = nil, grantedScopes: String? = nil) async throws {
+    func addAccount(token: String, expectedAccountID: String? = nil, grantedScopes: String? = nil, requireProfileWrite: Bool = false) async throws {
         try ensureActiveAccount()
         // Validate before replacing any existing credential. No secrets enter metadata or logs.
         var request = URLRequest(url: URL(string: "https://api.github.com/user")!)
@@ -873,7 +911,7 @@ final class GitHub: ObservableObject {
             throw AppError(text: "浏览器授权的账号与当前账号不同，请在 GitHub 切换到当前账号后重试。原账号凭据未修改。")
         }
         let scopes = GitHubAccount.grantedScopes((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-OAuth-Scopes") ?? grantedScopes)
-        if expectedAccountID != nil, let scopes, !scopes.contains("user") {
+        if (requireProfileWrite && scopes?.contains("user") != true) || (expectedAccountID != nil && scopes?.contains("user") == false) {
             throw AppError(text: "GitHub 未授予社交账号管理所需的 user 权限，原账号凭据未修改。")
         }
         let account = GitHubAccount(id: String(id), login: user.login, avatarURL: user.avatar_url, oauthScopes: scopes)
@@ -935,6 +973,48 @@ final class GitHub: ObservableObject {
         try Task.checkCancellation()
         guard bytes.count <= 8 * 1024 * 1024 else { throw AppError(text: "响应过大，请在 GitHub 查看。") }
         return bytes
+    }
+    // The server's quota belongs to the account, not to a repository page or its task.
+    private static var workflowPollDeadlines: [String: Date] = [:]
+    func latestRepositoryWorkflowRun(_ repo: String) async throws -> WorkflowRun? {
+        while let delay = Self.workflowPollDeadlines[accountID]?.timeIntervalSinceNow, delay > 0 {
+            try ensureActiveAccount()
+            try await Task.sleep(nanoseconds: UInt64(min(delay, 86_400) * 1_000_000_000))
+        }
+        Self.workflowPollDeadlines[accountID] = nil
+        try Task.checkCancellation()
+        var r = try request(url(Self.repoPath(repo) + "/actions/runs", query: [.init(name: "per_page", value: "1")]))
+        r.cachePolicy = .reloadIgnoringLocalCacheData
+        let (bytes, response) = try await session.data(for: r, delegate: GitHubAPIRedirectPolicy())
+        if let http = response as? HTTPURLResponse, let deadline = Self.workflowPollDeadline(http, bytes, now: Date()) {
+            Self.workflowPollDeadlines[accountID] = max(Self.workflowPollDeadlines[accountID] ?? .distantPast, deadline)
+        }
+        try Task.checkCancellation()
+        try check(bytes, response, operation: "读取最近一次工作流运行")
+        guard bytes.count <= 8 * 1024 * 1024 else { throw AppError(text: "响应过大，请在 GitHub 查看。") }
+        return try JSONDecoder().decode(WorkflowRuns.self, from: bytes).workflow_runs.first
+    }
+    private static func workflowPollDeadline(_ http: HTTPURLResponse, _ data: Data, now: Date) -> Date? {
+        var deadline = now
+        if let retry = http.value(forHTTPHeaderField: "Retry-After") {
+            if let seconds = UInt64(retry) { deadline = now.addingTimeInterval(TimeInterval(seconds)) }
+            else {
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.timeZone = TimeZone(secondsFromGMT: 0)
+                formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+                deadline = formatter.date(from: retry) ?? now
+            }
+        }
+        let exhausted = http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0"
+        if exhausted, let epoch = http.value(forHTTPHeaderField: "X-RateLimit-Reset").flatMap(UInt64.init) {
+            deadline = max(deadline, Date(timeIntervalSince1970: TimeInterval(epoch)))
+        }
+        if deadline > now { return deadline }
+        if exhausted || http.statusCode == 429 { return now.addingTimeInterval(60) }
+        if http.statusCode == 403, let reason = try? JSONDecoder().decode(GitHubMessage.self, from: data).message.lowercased(),
+           reason.contains("rate limit") || reason.contains("abuse detection") { return now.addingTimeInterval(60) }
+        return nil
     }
     func repositoryPathCommits(_ repo: String, head: String, paths: [String]) async throws -> [String: PathCommitMetadata] {
         let (query, variables) = try PathCommitQuery.request(repo: repo, head: head, paths: paths)
@@ -1005,6 +1085,47 @@ final class GitHub: ObservableObject {
         return bytes
     }
     // END RemoteBranchMerge transport
+    // BEGIN CommentPhoto transport
+    func commentPhotoUploadAccess(_ repo: String) async throws -> Int {
+        try ensureActiveAccount(); try Task.checkCancellation()
+        struct Access: Decodable {
+            struct Permissions: Decodable { let push: Bool? }
+            let id: Int
+            let permissions: Permissions?
+        }
+        let r = try request(url(Self.repoPath(repo)))
+        let (data, response) = try await session.data(for: r, delegate: OfficialUpdateRedirectPolicy())
+        try check(data, response, operation: "检查照片附件权限")
+        let info = try JSONDecoder().decode(Access.self, from: data)
+        try ensureActiveAccount(); try Task.checkCancellation()
+        guard info.id > 0, info.permissions?.push == true else { throw AppError(text: CommentPhotoRules.permissionHelp) }
+        return info.id
+    }
+    func uploadCommentPhoto(_ repo: String, photo: CommentPhotoAttachment) async throws -> String {
+        // Recheck permission immediately before each upload; choosing photos never writes remotely.
+        let repositoryID = try await commentPhotoUploadAccess(repo)
+        try ensureActiveAccount(); try Task.checkCancellation()
+        let attributes = try FileManager.default.attributesOfItem(atPath: photo.file.path)
+        guard attributes[.type] as? FileAttributeType == .typeRegular,
+              let bytes = (attributes[.size] as? NSNumber)?.int64Value, bytes == photo.byteCount,
+              bytes > 0, bytes <= CommentPhotoRules.maximumBytes else { throw AppError(text: "照片文件无效、大小已变化或超过 10 MiB，请重新选择。") }
+        let endpoint = try CommentPhotoRules.uploadURL(repositoryID: repositoryID, name: photo.file.lastPathComponent, contentType: photo.contentType)
+        var r = try request(endpoint, method: "POST", binary: true)
+        r.setValue(String(bytes), forHTTPHeaderField: "Content-Length")
+        let (data, response) = try await session.upload(for: r, fromFile: photo.file, delegate: OfficialUpdateRedirectPolicy())
+        do { try check(data, response, operation: "上传 GitHub 原生评论照片") }
+        catch let error as GitHubAPIError {
+            if [403, 404].contains(error.status) { throw AppError(text: error.localizedDescription + "\n" + CommentPhotoRules.permissionHelp) }
+            throw error
+        }
+        try ensureActiveAccount(); try Task.checkCancellation()
+        guard (response as? HTTPURLResponse)?.statusCode == 201, data.count <= 16_384 else {
+            throw AppError(text: "未收到 GitHub 照片上传成功确认（201），未发送评论。")
+        }
+        struct Attachment: Decodable { let url: String }
+        return try CommentPhotoRules.validatedAssetURL(JSONDecoder().decode(Attachment.self, from: data).url)
+    }
+    // END CommentPhoto transport
     func communityMutate(_ repo: String, action: CommunityMutation, title: String = "", text: String = "") async throws -> Data {
         try ensureActiveAccount(); try Task.checkCancellation()
         let change = try CommunityMutationRules.request(action, title: title, text: text)
@@ -1091,9 +1212,9 @@ final class GitHub: ObservableObject {
         try Task.checkCancellation(); try ensureActiveAccount()
         return text
     }
-    func communityArtifact(_ repo: String, id: Int, name: String) async throws -> URL {
+    func communityArtifact(_ repo: String, id: Int, name: String, onTransfer: (ReleaseAssetDownloadDelegate) -> Void, progress: ((ReleaseDownloadProgress) -> Void)? = nil) async throws -> URL {
         guard id > 0 else { throw AppError(text: "无效构建产物编号") }
-        return try await download(request(url(Self.repoPath(repo) + "/actions/artifacts/\(id)/zip")), name: DownloadRules.safeName(name) + ".zip", redirect: WorkflowLogRedirectPolicy())
+        return try await download(request(url(Self.repoPath(repo) + "/actions/artifacts/\(id)/zip")), name: DownloadRules.safeName(name) + ".zip", redirect: WorkflowLogRedirectPolicy(), onTransfer: onTransfer, progress: progress)
     }
     // Dispatch uses the account-bound session and refuses redirects, including reads.
     var workflowDispatchSession: WorkflowDispatchSession { .init(accountID: accountID, generation: accountGeneration) }
@@ -1192,6 +1313,89 @@ final class GitHub: ObservableObject {
     func file(_ repo: String, path: String, branch: String = "") async throws -> Entry {
         let endpoint = try Self.repoPath(repo) + "/contents/" + Self.filePath(path)
         return try await decoded(Entry.self, endpoint, query: branch.isEmpty ? [] : [.init(name: "ref", value: branch)])
+    }
+    func repositoryFilePreview(_ repo: String, path: String, ref: String, allowEditing: Bool = false) async throws -> RepositoryFilePreview {
+        guard RepositoryFilePreviewRules.canPreview(path: path) else { throw AppError(text: "此文件类型暂不支持预览。") }
+        let base = try Self.repoPath(repo)
+        let endpoint = try base + "/contents/" + Self.filePath(path)
+        let query: [URLQueryItem] = ref.isEmpty ? [] : [.init(name: "ref", value: ref)]
+        let (metadata, _) = try await previewResponse(endpoint, query: query, accept: "application/vnd.github.object+json", maximum: 2 * 1024 * 1024 + 1)
+        guard metadata.count <= 2 * 1024 * 1024 else { throw AppError(text: "文件信息超过预览限制。") }
+        let entry = try JSONDecoder().decode(Entry.self, from: metadata)
+        guard entry.type == "file", entry.path.utf8.elementsEqual(path.utf8), Self.validPreviewSHA(entry.sha),
+              let size = entry.size, size >= 0 else { throw AppError(text: "GitHub 未返回匹配的文件信息。") }
+        let limit = RepositoryFilePreviewRules.byteLimit(for: path)
+        if size > limit, RepositoryFilePreviewRules.media(for: path) != nil {
+            throw AppError(text: "文件超过 \(limit / (1024 * 1024)) MiB 预览限制，可下载后打开。")
+        }
+        let bytes: Data
+        if size <= limit, entry.encoding == "base64", let content = entry.content,
+           let inline = Data(base64Encoded: content, options: .ignoreUnknownCharacters), inline.count == size {
+            bytes = inline
+        } else {
+            // Pin the second request to this response's blob; the branch may move meanwhile.
+            let maximum = limit + 1
+            let (raw, response) = try await previewResponse(base + "/git/blobs/" + entry.sha,
+                accept: "application/vnd.github.raw+json", maximum: maximum, range: "bytes=0-\(limit)")
+            let expected = min(size, maximum)
+            let expectedRange = "bytes 0-\(expected - 1)/\(size)"
+            guard raw.count == expected,
+                  response.statusCode == 200 || (response.statusCode == 206 && expected > 0 &&
+                    response.value(forHTTPHeaderField: "Content-Range") == expectedRange) else {
+                throw AppError(text: "GitHub 未返回完整文件或有效的预览片段。")
+            }
+            bytes = raw
+        }
+        let truncated = size > limit
+        let preview = try await RepositoryFilePreview.decode(truncated ? Data(bytes.prefix(limit)) : bytes,
+            path: path, truncated: truncated, editableSHA: allowEditing && !truncated ? entry.sha : nil)
+        try ensureActiveAccount(); try Task.checkCancellation()
+        return preview
+    }
+    func commitMediaComparison(_ repo: String, parentSHA: String, commitSHA: String) async throws -> CommitMediaComparison {
+        guard Self.validPreviewSHA(parentSHA), Self.validPreviewSHA(commitSHA) else {
+            throw AppError(text: "无法确认差异所需的提交标识。")
+        }
+        let path = try Self.repoPath(repo) + "/compare/" + parentSHA + "..." + commitSHA
+        let limit = 8 * 1024 * 1024
+        let (result, _) = try await previewResponse(path, query: [.init(name: "per_page", value: "1"), .init(name: "page", value: "1")],
+            accept: "application/vnd.github+json", maximum: limit + 1)
+        guard result.count <= limit else { throw AppError(text: "提交比较超过读取限制。") }
+        return try JSONDecoder().decode(CommitMediaComparison.self, from: result)
+    }
+    private static func validPreviewSHA(_ sha: String) -> Bool {
+        sha.utf8.count == 40 && sha.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) || (65...70).contains($0) }
+    }
+    private func previewResponse(_ path: String, query: [URLQueryItem] = [], accept: String,
+                                 maximum: Int, range: String? = nil) async throws -> (Data, HTTPURLResponse) {
+        var r = try request(url(path, query: query))
+        r.cachePolicy = .reloadIgnoringLocalCacheData
+        r.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        r.setValue(accept, forHTTPHeaderField: "Accept")
+        if let range {
+            r.setValue(range, forHTTPHeaderField: "Range")
+            r.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        }
+        let (bytes, response) = try await session.bytes(for: r, delegate: GitHubAPIRedirectPolicy())
+        defer { bytes.task.cancel() }
+        try ensureActiveAccount(); try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse else { throw AppError(text: "无有效服务器响应") }
+        guard http.statusCode == 200 || (range != nil && http.statusCode == 206) else {
+            try check(Data(), response, operation: "读取文件预览")
+            throw AppError(text: "GitHub 返回了非预期的预览响应。")
+        }
+        let result = try await Self.readPreviewBytes(bytes, maximum: maximum)
+        try ensureActiveAccount(); try Task.checkCancellation()
+        return (result, http)
+    }
+    nonisolated private static func readPreviewBytes(_ bytes: URLSession.AsyncBytes, maximum: Int) async throws -> Data {
+        var result = Data()
+        for try await byte in bytes {
+            result.append(byte)
+            if result.count == maximum { break }
+            if result.count % (16 * 1024) == 0 { try Task.checkCancellation() }
+        }
+        return result
     }
     func commit(_ repo: String, path: String, bytes: Data, sha: String?, message: String, branch: String) async throws {
         _ = try RepoQueue.addingUploadBytes(Int64(bytes.count), to: 0)
@@ -1403,11 +1607,11 @@ final class GitHub: ObservableObject {
     func publish(_ repo: String, release: Release) async throws -> Release {
         try await decoded(Release.self, Self.repoPath(repo) + "/releases/\(release.id)", method: "PATCH", object: ["draft": false])
     }
-    func downloadFile(_ repo: String, entry: Entry, branch: String) async throws -> URL {
+    func downloadFile(_ repo: String, entry: Entry, branch: String, progress: ((ReleaseDownloadProgress) -> Void)? = nil) async throws -> URL {
         let endpoint = try Self.repoPath(repo) + "/contents/" + Self.filePath(entry.path)
         var r = try request(url(endpoint, query: branch.isEmpty ? [] : [.init(name: "ref", value: branch)]))
         r.setValue("application/vnd.github.raw+json", forHTTPHeaderField: "Accept")
-        return try await download(r, name: entry.name)
+        return try await download(r, name: entry.name, progress: progress)
     }
     func downloadAsset(_ repo: String, asset: Asset) async throws -> URL {
         let endpoint = try Self.repoPath(repo) + "/releases/assets/" + String(asset.id)
@@ -1415,15 +1619,21 @@ final class GitHub: ObservableObject {
         r.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
         return try await download(r, name: asset.name, redirect: ReleaseAssetRedirectPolicy())
     }
-    func downloadZIP(_ repo: String, branch: String) async throws -> URL {
+    func downloadZIP(_ repo: String, branch: String, progress: ((ReleaseDownloadProgress) -> Void)? = nil) async throws -> URL {
         let repo = try RepositoryInput.parse(repo)
         let endpoint = try Self.repoPath(repo) + "/zipball" + (branch.isEmpty ? "" : "/" + Self.component(branch))
-        return try await download(request(url(endpoint)), name: repo.replacingOccurrences(of: "/", with: "-") + ".zip")
+        return try await download(request(url(endpoint)), name: repo.replacingOccurrences(of: "/", with: "-") + ".zip", progress: progress)
     }
-    private func download(_ request: URLRequest, name: String, redirect: URLSessionTaskDelegate = ArchiveRedirectPolicy()) async throws -> URL {
-        let (tmp, response) = try await session.download(for: request, delegate: redirect)
+    private func download(_ request: URLRequest, name: String, redirect: URLSessionTaskDelegate = ArchiveRedirectPolicy(), onTransfer: (ReleaseAssetDownloadDelegate) -> Void = { _ in }, progress: ((ReleaseDownloadProgress) -> Void)? = nil) async throws -> URL {
+        let transfer = ReleaseAssetDownloadDelegate(update: { [weak self] value in
+            guard let self, self.isCurrentSession else { return }
+            progress?(value)
+        }, policy: redirect, deliverOnMainActor: true)
+        onTransfer(transfer)
+        defer { transfer.stop() }
+        let (tmp, response) = try await transfer.download(using: session, request: request)
         defer { try? FileManager.default.removeItem(at: tmp) }
-        try ensureActiveAccount()
+        try Task.checkCancellation(); try ensureActiveAccount()
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         var body = Data()
         if !(200..<300).contains(status), let handle = try? FileHandle(forReadingFrom: tmp) {
@@ -1435,7 +1645,8 @@ final class GitHub: ObservableObject {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let safe = DownloadRules.safeName(name)
         let target = dir.appendingPathComponent(safe)
-        try FileManager.default.moveItem(at: tmp, to: target)
+        do { try FileManager.default.moveItem(at: tmp, to: target) }
+        catch { try? FileManager.default.removeItem(at: dir); throw error }
         return target
     }
     // These bounded endpoints do not use decoded(): large JSON is parsed off MainActor.
@@ -1465,7 +1676,8 @@ final class GitHub: ObservableObject {
         if let page, !ReleaseManagementRules.validPage(page) { throw AppError(text: "已达分页预算，请在 GitHub 查看更多。") }
         let body = try object.map { try JSONSerialization.data(withJSONObject: $0) }
         let query: [URLQueryItem] = page.map { [.init(name: "per_page", value: String(perPage)), .init(name: "page", value: String($0))] } ?? []
-        let r = try request(url(Self.repoPath(canonical) + suffix, query: query), method: method, body: body)
+        var r = try request(url(Self.repoPath(canonical) + suffix, query: query), method: method, body: body)
+        r.cachePolicy = .reloadIgnoringLocalCacheData
         let budget = ReleaseAPIRedirectPolicy()
         let file: URL
         let response: URLResponse
@@ -1489,6 +1701,11 @@ final class GitHub: ObservableObject {
             }
             try check(payload, response, operation: "发行版管理")
         } else { try check(Data(), response, operation: "发行版管理") }
+        if method == "POST" || method == "PATCH" {
+            guard (response as? HTTPURLResponse)?.statusCode == (method == "POST" ? 201 : 200) else {
+                throw AppError(text: "发行版请求未收到最终成功确认，请刷新核实，勿直接重试。")
+            }
+        }
         let result = try await Task.detached { try ReleaseJSON.decode(type, file: file) }.value
         try Task.checkCancellation(); try ensureActiveAccount()
         return result
@@ -1552,6 +1769,45 @@ final class GitHub: ObservableObject {
         guard id > 0 else { throw AppError(text: "无效发行版 ID") }
         return try await managedJSON(ManagedRelease.self, repo: repo, suffix: "/releases/\(id)")
     }
+    func managedTargetHead(_ repo: String, target: String) async throws -> String {
+        if CommitFileRules.isCommitSHA(target) {
+            let commit = try await managedJSON(GitObject.self, repo: repo, suffix: "/git/commits/" + Self.component(target))
+            guard commit.sha.lowercased() == target.lowercased() else { throw AppError(text: "提交目标已变化。") }
+            return commit.sha
+        }
+        guard DesktopRules.validBranch(target) else { throw AppError(text: "无效的发行目标分支。") }
+        let ref = try await managedJSON(GitReference.self, repo: repo, suffix: "/git/ref/heads/" + Self.filePath(target))
+        guard CommitFileRules.isCommitSHA(ref.object.sha) else { throw AppError(text: "发行目标分支缺少有效的提交。") }
+        return ref.object.sha
+    }
+    /// A tag can point at another annotated tag. Only the peeled commit identifies the released code.
+    func verifyManagedTarget(_ repo: String, tag: String, expected: String, release: ManagedRelease? = nil) async throws {
+        guard CommitFileRules.isCommitSHA(expected), ReleaseManagementRules.validTag(tag), release == nil || release?.tag_name == tag else {
+            throw AppError(text: "缺少有效的目标提交或标签。")
+        }
+        struct Object: Decodable { let type: String; let sha: String }
+        struct Reference: Decodable { let object: Object }
+        var target: Object
+        do {
+            target = try await managedJSON(Reference.self, repo: repo, suffix: "/git/ref/tags/" + Self.filePath(tag)).object
+        } catch let error as ManagedReleaseHTTPError where error.status == 404 {
+            guard let release else { return }
+            guard release.draft, release.target_commitish?.lowercased() == expected.lowercased() else {
+                throw AppError(text: "无法核实发行版目标，请刷新标签与草稿后再继续。")
+            }
+            return
+        }
+        var seen = Set<String>()
+        while target.type == "tag" {
+            guard CommitFileRules.isCommitSHA(target.sha), seen.count < 32, seen.insert(target.sha).inserted else {
+                throw AppError(text: "无法解析此标签的目标提交。")
+            }
+            target = try await managedJSON(Reference.self, repo: repo, suffix: "/git/tags/" + Self.component(target.sha)).object
+        }
+        guard target.type == "commit", target.sha.lowercased() == expected.lowercased() else {
+            throw AppError(text: "Git 标签 \(tag) 的目标与确认的提交 \(expected.prefix(8)) 不一致。请核对标签后再继续。")
+        }
+    }
     func managedAssets(_ repo: String, id: Int, page: Int) async throws -> [Asset] {
         guard id > 0 else { throw AppError(text: "无效发行版 ID") }
         return try await managedJSON([Asset].self, repo: repo, suffix: "/releases/\(id)/assets", page: page)
@@ -1583,11 +1839,26 @@ final class GitHub: ObservableObject {
         if let original, form.initialLatestID == original.id, form.marker == .latest {
             object.removeValue(forKey: "make_latest") // Preserve an unchanged official Latest; do not promote it again.
         }
-        if original == nil && !form.branch.isEmpty { object["target_commitish"] = form.branch }
+        if !form.branch.isEmpty { object["target_commitish"] = form.branch }
+        let verifyTarget = original?.draft == true && (!form.draft || !form.branch.isEmpty)
+        if verifyTarget {
+            try await verifyManagedTarget(repo, tag: form.tag, expected: form.branch)
+        }
         // PATCH only changes release metadata; never calls git refs/tag mutation APIs.
-        return try await managedJSON(ManagedRelease.self, repo: repo,
+        let saved = try await managedJSON(ManagedRelease.self, repo: repo,
             suffix: original.map { "/releases/\($0.id)" } ?? "/releases",
             method: original == nil ? "POST" : "PATCH", object: object)
+        guard saved.id > 0, original == nil || saved.id == original?.id,
+              saved.tag_name == form.tag, saved.draft == form.draft, saved.prerelease == form.prerelease else {
+            throw AppError(text: "发行版最终状态与请求不符，请刷新核实；未确认保存或发布成功。")
+        }
+        if verifyTarget {
+            do { try await verifyManagedTarget(repo, tag: form.tag, expected: form.branch, release: saved) }
+            catch {
+                throw AppError(text: "GitHub 已保存发行版，但目标提交尚未核实。请刷新发行版和标签。\n" + error.localizedDescription)
+            }
+        }
+        return saved
     }
     func deleteManagedRelease(_ repo: String, original: ManagedRelease, asset: Asset?) async throws {
         try await managedWriteAccess(repo)
@@ -1629,9 +1900,13 @@ final class GitHub: ObservableObject {
         let r = try request(c.url!, method: "POST", binary: true)
         let (data, response) = try await session.upload(for: r, fromFile: file, delegate: ManagedUploadProgress(update: progress))
         try Task.checkCancellation(); try check(data, response, operation: "上传附件")
+        guard (response as? HTTPURLResponse)?.statusCode == 201 else { throw AppError(text: "附件上传未收到最终成功确认，请刷新核实，勿直接重试。") }
         guard data.count <= ReleaseManagementRules.jsonLimit else { throw AppError(text: "上传响应超预算，请刷新核实。") }
         let asset = try await Task.detached { try JSONDecoder().decode(Asset.self, from: data) }.value
         try Task.checkCancellation(); try ensureActiveAccount()
+        guard asset.id > 0, asset.name == file.lastPathComponent, Int64(asset.size) == size else {
+            throw AppError(text: "上传附件身份或大小不匹配，请刷新核实；未确认成功。")
+        }
         return asset
     }
     func downloadManagedAsset(_ repo: String, asset: Asset, progress: @escaping (Double) -> Void) async throws -> URL {
@@ -1643,7 +1918,7 @@ final class GitHub: ObservableObject {
         guard asset.id > 0 else { throw AppError(text: "无效附件编号") }
         var r = try request(url(Self.repoPath(repo) + "/releases/assets/\(asset.id)"))
         r.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
-        return try await download(r, name: asset.name, redirect: ReleaseAssetDownloadDelegate(update: transfer))
+        return try await download(r, name: asset.name, redirect: ReleaseAssetRedirectPolicy(), progress: transfer)
     }
 
 }
@@ -1712,13 +1987,21 @@ extension GitHub {
         return bytes
     }
     // MARK: - Upstream sync
-    // Step 1 is read-only: one compare request, no refs, no merges.
-    func upstreamCompare(repo: String, base: String, upstream: UpstreamSyncRules.Target) async throws -> UpstreamCompare {
-        let path = try UpstreamSyncRules.comparePath(repo: repo, base: base, upstream: upstream)
-        return try await decoded(UpstreamCompare.self, path)
+    func upstreamCompare(repo: String, base: String, upstream: UpstreamSyncRules.Target) async throws -> UpstreamSyncRules.Preview {
+        let destination = try UpstreamSyncRules.target(repository: repo, branch: base)
+        let baseSHA = try await upstreamBranchHead(repo: destination.repository, branch: destination.branch)
+        let sourceSHA = try await upstreamBranchHead(repo: upstream.repository, branch: upstream.branch)
+        let path = try UpstreamSyncRules.comparePath(repo: destination.repository, baseSHA: baseSHA, sourceSHA: sourceSHA)
+        let comparison = try await decoded(UpstreamCompare.self, path)
+        return .init(destination: destination, source: upstream, baseSHA: baseSHA, sourceSHA: sourceSHA, comparison: comparison)
     }
     func upstreamBranchHead(repo: String, branch: String) async throws -> String {
-        let bytes = try await data(try UpstreamSyncRules.branchHeadPath(repo: repo, branch: branch))
+        let path = try UpstreamSyncRules.branchHeadPath(repo: repo, branch: branch)
+        var r = try request(url(path))
+        r.cachePolicy = .reloadIgnoringLocalCacheData
+        let (bytes, response) = try await session.data(for: r, delegate: OfficialUpdateRedirectPolicy())
+        try check(bytes, response, operation: "读取同步分支")
+        try Task.checkCancellation()
         guard let sha = UpstreamSyncRules.objectSHA(bytes) else {
             throw AppError(text: "未能读取目标分支的最新提交，请刷新后重试。")
         }
@@ -1731,13 +2014,13 @@ extension GitHub {
         _ = try await data(try UpstreamSyncRules.refsPath(repo: repo), method: "POST",
                            object: UpstreamSyncRules.refObject(ref: ref, sha: sha))
     }
-    func mergeUpstream(repo: String, base: String, upstream: UpstreamSyncRules.Target,
+    func mergeUpstream(repo: String, base: String, baseSHA: String, sourceSHA: String,
                        message: String) async throws -> UpstreamSyncRules.MergeOutcome {
         try ensureActiveAccount()
         try await requireWriteAccess(repo)
         try Task.checkCancellation()
         let body = try JSONSerialization.data(withJSONObject:
-            UpstreamSyncRules.mergeObject(base: base, upstream: upstream, message: message))
+            UpstreamSyncRules.mergeObject(base: base, sourceSHA: sourceSHA, message: message))
         var r = try request(url(try UpstreamSyncRules.mergesPath(repo: repo)), method: "POST", body: body)
         r.cachePolicy = .reloadIgnoringLocalCacheData
         let (bytes, response) = try await session.data(for: r)
@@ -1748,28 +2031,25 @@ extension GitHub {
                                  reason: UpstreamSyncRules.message(bytes) ?? "GitHub 拒绝了合并请求",
                                  permissions: http.value(forHTTPHeaderField: "X-Accepted-GitHub-Permissions"))
         }
-        return UpstreamSyncRules.mergeOutcome(status: http.statusCode, body: bytes)
-    }
-    /// Fast-forward only: the request always sends force: false.
-    func applyUpstreamFastForward(repo: String, branch: String,
-                                  sha: String) async throws -> UpstreamSyncRules.ApplyOutcome {
-        guard UpstreamSyncRules.validSHA(sha) else { throw AppError(text: "提交 SHA 无效，未更新分支。") }
-        try ensureActiveAccount()
-        try await requireWriteAccess(repo)
-        try Task.checkCancellation()
-        let body = try JSONSerialization.data(withJSONObject: UpstreamSyncRules.applyObject(sha: sha))
-        var r = try request(url(try UpstreamSyncRules.branchRefPath(repo: repo, branch: branch)),
-                            method: "PATCH", body: body)
-        r.cachePolicy = .reloadIgnoringLocalCacheData
-        let (bytes, response) = try await session.data(for: r)
-        try Task.checkCancellation(); try ensureActiveAccount()
-        guard let http = response as? HTTPURLResponse else { throw AppError(text: "无有效服务器响应") }
-        if [401, 403, 404].contains(http.statusCode) {
-            throw GitHubAPIError(status: http.statusCode, operation: "应用快进更新",
-                                 reason: UpstreamSyncRules.message(bytes) ?? "GitHub 拒绝了引用更新",
-                                 permissions: http.value(forHTTPHeaderField: "X-Accepted-GitHub-Permissions"))
+        let outcome = UpstreamSyncRules.mergeOutcome(status: http.statusCode, body: bytes)
+        if case .merged(let sha) = outcome, sha != sourceSHA {
+            struct CreatedMerge: Decodable { let parents: [GitObject] }
+            let merge = try JSONDecoder().decode(CreatedMerge.self, from: bytes)
+            guard merge.parents.map(\.sha) == [baseSHA, sourceSHA] else {
+                throw AppError(text: "临时分支合并时已变化，合并提交与预览不符。请重新预览。")
+            }
         }
-        return UpstreamSyncRules.applyOutcome(status: http.statusCode, body: bytes)
+        return outcome
+    }
+    /// Fast-forward only, conditional on the target still pointing at the previewed commit.
+    func applyUpstreamFastForward(repo: String, branch: String, before: String, sha: String) async throws {
+        guard UpstreamSyncRules.validSHA(before), UpstreamSyncRules.validSHA(sha), DesktopRules.validBranch(branch) else {
+            throw AppError(text: "提交或分支无效，未更新分支。")
+        }
+        try ensureActiveAccount()
+        let info = try await repository(repo)
+        guard info.permissions?.push == true, let repositoryID = info.node_id else { throw AppError(text: "缺少仓库标识或推送权限。") }
+        try await compareAndUpdateBranch(repositoryID: repositoryID, branch: branch, before: before, after: sha, operation: "应用快进更新")
     }
 }
 

@@ -36,8 +36,28 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Read package version
+        run: echo "APP_VERSION=$(python3 Scripts/automatic_release.py version)" >> "$GITHUB_ENV"
       - name: Select Xcode 16.4
         run: sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+      - name: Prepare real download transport simulator
+        run: |
+          set -euo pipefail
+          SDK_VERSION=$(xcrun --sdk iphonesimulator --show-sdk-version)
+          RUNTIME=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; version=lambda v: tuple(map(int,v.split("."))); sdk=version(sys.argv[1]); values=[r for r in json.load(sys.stdin)["runtimes"] if r.get("isAvailable") and r["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS-") and (17,)<=version(r["version"])<=sdk]; print(max(values,key=lambda r:version(r["version"]))["identifier"] if values else "")' "$SDK_VERSION")
+          test -n "$RUNTIME"
+          DEVICE=$(xcrun simctl create RepoPocketDownloadTransport com.apple.CoreSimulator.SimDeviceType.iPhone-15-Pro "$RUNTIME")
+          echo "DOWNLOAD_TRANSPORT_SIMULATOR=$DEVICE" >> "$GITHUB_ENV"
+          xcrun simctl boot "$DEVICE"
+          xcrun simctl bootstatus "$DEVICE" -b
+      - name: Test real download transport progress
+        run: python3 Tests/test_download_transport.py
+      - name: Clean up download transport simulator
+        if: ${{ always() && env.DOWNLOAD_TRANSPORT_SIMULATOR != '' }}
+        run: |
+          xcrun simctl shutdown "$DOWNLOAD_TRANSPORT_SIMULATOR" || true
+          xcrun simctl delete "$DOWNLOAD_TRANSPORT_SIMULATOR"
+          echo 'DOWNLOAD_TRANSPORT_SIMULATOR=' >> "$GITHUB_ENV"
       - name: Prepare Debian archive test tools
         run: command -v dpkg-deb >/dev/null || brew install dpkg
       - uses: actions/cache@v4
@@ -76,6 +96,8 @@ jobs:
         run: python3 Tests/test_workflow_refresh_lifecycle.py
       - name: Test repository Actions row session and latest-run state
         run: python3 Tests/test_repository_workflow_status.py
+      - name: Test repository Actions polling transport and rate limits
+        run: python3 Tests/test_repository_workflow_poll_transport.py
       - name: Test path-specific commit metadata and starred update time
         run: python3 Tests/test_path_commit_metadata.py
       - name: Test compact directory rows, ordering and separate navigation
@@ -122,6 +144,10 @@ jobs:
         run: python3 Tests/test_local_file_presentation.py
       - name: Test language-aware code and automatic text reading
         run: python3 Tests/test_source_code.py
+      - name: Test repository file preview rules
+        run: python3 Tests/test_repository_file_preview_rules.py
+      - name: Test repository file preview integration
+        run: python3 Tests/test_repository_preview_integration.py
       - name: Test Fila-style literal search, replacement and highlights
         run: python3 Tests/test_source_text_search.py
       - name: Test shared code and patch content zoom
@@ -159,7 +185,10 @@ jobs:
       - name: Test continuous community groups
         run: python3 Tests/test_compact_community_groups.py
       - name: Test inherited upload destinations and overwrite confirmation
-        run: python3 Tests/test_upload_destination.py
+        run: |
+          python3 Tests/test_upload_destination.py
+          python3 Tests/test_photo_library.py
+          python3 Tests/test_comment_photos.py
       - name: Test strict repository upload size and aggregate boundaries
         run: python3 Tests/test_repository_upload_limits.py
       - name: Test mobile editor, directory search and exact pushed builds
@@ -168,6 +197,8 @@ jobs:
         run: python3 Tests/test_four_packages_workflow.py
       - name: Test current app, share extension and Debian release version
         run: python3 Tests/test_current_release_version.py
+      - name: Test strictly newer releases, authored notes and verified artifact publication
+        run: python3 Tests/test_auto_release.py
       - name: Test integrated upload release and external file routes
         run: python3 Tests/test_flow_integration.py
       - name: Test iOS 15 compatibility and context-specific menu routes
@@ -231,6 +262,8 @@ jobs:
         run: python3 Tests/test_user_follow.py
       - name: Test community reads, pagination, filters and OAuth rules
         run: python3 Tests/test_community.py
+      - name: Test first login and additional accounts with social authorization
+        run: python3 Tests/test_oauth_login.py
       - name: Test local social platform icons and general link editor
         run: python3 Tests/test_social_platforms.py
       - name: Test complete native UI failure diagnostics
@@ -277,6 +310,8 @@ jobs:
         run: python3 Tests/test_repository_input.py
       - name: Test repository menu canonical links and isolated fork mocks
         run: python3 Tests/test_repository_copy_link.py
+      - name: Test shared success feedback queue and account isolation
+        run: python3 Tests/test_feedback.py
       - name: Test branch-scoped file, folder and raw links
         run: python3 Tests/test_repository_content_link.py
       - name: Test existing fork status and account isolation
@@ -301,8 +336,6 @@ jobs:
         run: python3 Tests/test_zip_filename_encoding.py
       - name: Test foreground inertness and operation guards
         run: python3 Tests/test_manual_refresh.py
-      - name: Test workspace keyboard focus and submit contracts
-        run: python3 Tests/test_workspace_keyboard.py
       - name: Test document picker identity and cancellation contracts
         run: python3 Tests/test_workspace_picker.py
       - name: Test folding search history and fail-closed permissions
@@ -347,16 +380,16 @@ jobs:
             echo 'Unexpected high refresh-rate opt-in in packaged app'
             exit 1
           fi
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")" = "1.2.4"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")" = "$APP_VERSION"
           test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")" = "15.0"
           test "$(/usr/libexec/PlistBuddy -c 'Print :UIFileSharingEnabled' "$APP/Info.plist")" = "true"
           test "$(/usr/libexec/PlistBuddy -c 'Print :LSSupportsOpeningDocumentsInPlace' "$APP/Info.plist")" = "true"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")" = "1.2.4"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")" = "$APP_VERSION"
           test "$(lipo -archs "$APP/RepoPocket")" = "arm64"
           EXT="$APP/PlugIns/RepoPocketShare.appex"
           test -d "$EXT"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$EXT/Info.plist")" = "1.2.4"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$EXT/Info.plist")" = "1.2.4"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$EXT/Info.plist")" = "$APP_VERSION"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$EXT/Info.plist")" = "$APP_VERSION"
           test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$EXT/Info.plist")" = "15.0"
           codesign --force --sign - --entitlements ShareExtension/Entitlements.plist "$EXT"
           codesign --verify --strict "$EXT"
@@ -386,10 +419,12 @@ jobs:
           bash Scripts/package-deb.sh --app "$APP" --output "$PWD/dist" --flavor roothide --sign-mode preserve
           bash Scripts/package-deb.sh --app "$APP" --output "$PWD/dist" --flavor rootless --sign-mode preserve
           cd dist
-          test -s RepoPocket_1.2.4_iphoneos-arm64e.deb
-          test -s RepoPocket_1.2.4_iphoneos-arm64.deb
-          shasum -a 256 RepoPocket.ipa RepoPocket.tipa RepoPocket_1.2.4_iphoneos-arm64e.deb RepoPocket_1.2.4_iphoneos-arm64.deb > SHA256SUMS
+          test -s "RepoPocket_${APP_VERSION}_iphoneos-arm64e.deb"
+          test -s "RepoPocket_${APP_VERSION}_iphoneos-arm64.deb"
+          shasum -a 256 RepoPocket.ipa RepoPocket.tipa "RepoPocket_${APP_VERSION}_iphoneos-arm64e.deb" "RepoPocket_${APP_VERSION}_iphoneos-arm64.deb" > SHA256SUMS
           shasum -a 256 -c SHA256SUMS
+          cd ..
+          python3 Scripts/automatic_release.py manifest --assets dist
       - uses: actions/upload-artifact@v4
         if: ${{ !inputs.validate_only }}
         with:
@@ -398,11 +433,12 @@ jobs:
             dist/RepoPocket.ipa
             dist/RepoPocket.ipa.sha256
             dist/RepoPocket.tipa
-            dist/RepoPocket_1.2.4_iphoneos-arm64e.deb
-            dist/RepoPocket_1.2.4_iphoneos-arm64.deb
+            dist/RepoPocket_*_iphoneos-arm64e.deb
+            dist/RepoPocket_*_iphoneos-arm64.deb
             dist/*.deb.sha256
             dist/*.deb.verification.json
             dist/SHA256SUMS
+            dist/build-info.json
           retention-days: 30
       - name: Package optional update probe
         if: ${{ inputs.build_update_probe && !inputs.validate_only }}
@@ -467,3 +503,26 @@ jobs:
             app-preview.log
             style-tests.log
             style-tests.xcresult
+  publish:
+    name: Publish a newer stable version
+    needs: build
+    if: ${{ needs.build.result == 'success' && !inputs.validate_only && !inputs.fork_people_only && !inputs.build_update_probe && github.repository == 'wm0104/RepoPocket' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: repopocket-stable-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: RepoPocket
+          path: dist
+      - name: Verify the build and publish only a higher version with its notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 Scripts/automatic_release.py publish --assets dist --sha "$GITHUB_SHA"

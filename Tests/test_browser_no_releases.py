@@ -125,10 +125,16 @@ class BrowserRollbackTests(unittest.TestCase):
         normalized = normalized[:upload_start] + normalized[upload_end:]
         # Only the new remote-branch rename and delete methods are excluded; their
         # permission, protected/default/current branch and acknowledgement tests are separate.
-        deletion_start = normalized.index('    /// Local-facing rename becomes create-then-delete on GitHub:')
+        deletion_start = normalized.index('    func renameBranch(')
         deletion_end = normalized.index('    func fetchWorkspace(', deletion_start)
         self.assertEqual(normalized[deletion_start:deletion_end].count('    func '), 2)
+        self.assertEqual(normalized[deletion_start:deletion_end].count('    private func '), 1)
+        self.assertIn('private func compareAndUpdateBranch(', normalized[deletion_start:deletion_end])
         normalized = normalized[:deletion_start] + normalized[deletion_end:]
+        normalized = normalized.replace('    var node_id: String? = nil\n', '', 1)
+        commit_lookup = 'decoded(GitObject.self, Self.repoPath(repo) + "/commits/" + Self.component(selected))'
+        self.assertEqual(normalized.count(commit_lookup), 1)
+        normalized = normalized.replace(commit_lookup, commit_lookup.replace('GitObject.self', 'GitCommitInfo.self'))
         # Normalize the removed manual cache reset and the exact bounded error
         # read only; every other historic transport byte remains protected.
         self.assertNotIn('    func clearMemoryCaches()', normalized)
@@ -267,7 +273,19 @@ class BrowserRollbackTests(unittest.TestCase):
         search_end = normalized.index('    func searchUsers(', search_start)
         self.assertNotIn('\n    func ', normalized[search_start + 5:search_end])
         normalized = normalized[:search_start] + normalized[search_end:]
-        self.assertEqual(normalized.rstrip() + '\n}\n', api_original)
+        # Bounded authenticated file previews are independently covered by test_repository_preview_integration.py.
+        preview_start = normalized.index('    func repositoryFilePreview(')
+        preview_end = normalized.index('    func commit(_ repo:', preview_start)
+        normalized = normalized[:preview_start] + normalized[preview_end:]
+        # Real-byte download progress has its own production delegate/controller harness;
+        # retain byte-exact protection for every unrelated method.
+        import re
+        def without_progress_transport(source):
+            names = 'fetchWorkspace|downloadWorkspace|downloadBlob|communityArtifact|downloadFile|downloadZIP|download'
+            return re.sub(r'    (?:private )?func (' + names + r')\([\s\S]*?\n    }',
+                          lambda match: '    // approved real-byte transport: ' + match.group(1), source)
+        self.assertEqual(without_progress_transport(normalized.rstrip() + '\n}\n'),
+                         without_progress_transport(api_original))
         self.assertEqual(BROWSER.count('.task { await load() }'), 1)
         self.assertIn('metadataFresh && RepositoryWriteRules.canWrite', BROWSER)
         self.assertIn('RepositoryBrowserActionMenu(', BROWSER)

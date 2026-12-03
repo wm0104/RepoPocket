@@ -29,7 +29,7 @@ assert '.swipeActions(edge: .trailing, allowsFullSwipe: false)' in sections
 assert 'api.starredRepositories()' in sections
 assert 'api.fork(repository.full_name)' in sections
 assert 'RoundedRectangle(cornerRadius: radius, style: .continuous)' in style
-assert 'let radius: CGFloat = 10' in style
+assert 'let radius = AppSurfaceMetrics.groupRadius' in style
 for forbidden in ['withAnimation', 'DisclosureGroup', 'RepositorySectionContainer', 'List { List']:
     assert forbidden not in sections
 assert 'Section("直接打开仓库")' not in home
