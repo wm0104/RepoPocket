@@ -28,7 +28,7 @@ class ReadingDensityTests(unittest.TestCase):
 
     def test_shared_cards_use_small_corners_without_clipping_native_rows(self):
         text = source("WorkspaceSelectionUI.swift")
-        self.assertIn("let radius: CGFloat = 10", text)
+        self.assertIn("let radius = AppSurfaceMetrics.groupRadius", text)
         self.assertIn("cornerRadius: radius, style: .continuous", text)
         self.assertIn("top ? 0 : radius", text)
         self.assertIn("bottom ? 0 : radius", text)
@@ -36,7 +36,7 @@ class ReadingDensityTests(unittest.TestCase):
         self.assertEqual(list_style.count('.clipShape('), 1)
         self.assertIn('.clipShape(Rectangle())', list_style)
         self.assertEqual(quota_cards.count('.clipShape('), 1)
-        self.assertIn('.clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))', quota_cards)
+        self.assertIn('.clipShape(RoundedRectangle(cornerRadius: AppSurfaceMetrics.cardRadius, style: .continuous))', quota_cards)
         self.assertIn('static let defaultValue = SoftGroupPresentation.list', list_style)
         self.assertNotIn('.clipShape(', list_style.split('struct SoftGroupRows:', 1)[1])
         self.assertIn("radius: CGFloat = 10", source("SheetStyle.swift"))

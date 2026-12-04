@@ -1,6 +1,20 @@
 import XCTest
 
 final class UploadEditorTests: XCTestCase {
+    func testPhotoLibraryOpensAndCancellationKeepsUploadQueue() {
+        let app = launch()
+        assertTarget(app, "debs/upload-editor-fixture.deb")
+        let photos = app.buttons["选择照片"]
+        reveal(photos, in: app); photos.tap()
+        let cancel = app.buttons.matching(NSPredicate(format: "label == %@ OR label == %@", "取消", "Cancel")).firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 15), app.debugDescription)
+        screenshot(app, "upload-system-photo-library")
+        cancel.tap()
+        XCTAssertTrue(photos.waitForExistence(timeout: 10))
+        assertTarget(app, "debs/upload-editor-fixture.deb")
+        assertReadOnly(app)
+    }
+
     func testDebRemainsOrdinaryUploadWithoutEditor() {
         let app = launch()
         assertTarget(app, "debs/upload-editor-fixture.deb")

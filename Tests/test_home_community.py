@@ -8,7 +8,9 @@ class HomeCommunityTests(unittest.TestCase):
         source=(ROOT/'RepoPocket/ActivityCalendar.swift').read_text().split('func load(refresh:',1)[1]
         self.assertNotIn('!busy',source.split('if refresh',1)[0], 'Refresh must cancel before checking busy')
         composer=(ROOT/'RepoPocket/CollaborationComposer.swift').read_text()
-        self.assertIn('CollaborationDraftRules.hasContent(',composer)
+        draft=(ROOT/'RepoPocket/CollaborationPhotoDraft.swift').read_text()
+        self.assertIn('CollaborationDraftRules.hasContent(',draft)
+        self.assertIn('draft.submission(',composer)
         people=(ROOT/'RepoPocket/UserConnectionsView.swift').read_text()
         self.assertIn('已达读取上限',people)
         discussion=(ROOT/'RepoPocket/CollaborationViews.swift').read_text().split('struct DiscussionView:',1)[1].split('struct PullFilesView:',1)[0]

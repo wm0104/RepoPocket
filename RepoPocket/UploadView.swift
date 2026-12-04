@@ -14,6 +14,7 @@ struct UploadView: View {
     @State private var alertText = ""
     @State private var repo: String
     @State private var branch: String
+    @StateObject private var staging = UploadStaging()
     @State private var queue: [PendingRepoItem] = []
     @State private var choosingItem: UUID?
     @State private var choosingDelete = false
@@ -30,8 +31,7 @@ struct UploadView: View {
 
     private struct UploadDestination {
         let target: RepositoryTarget
-        let files: [String: String]
-        let directories: Set<String>
+        let index: UploadPathIndex
     }
 
     init(api: GitHub, initialRepo: String = "", directory: String = "", initialBranch: String = "", initialFile: URL? = nil, openedFromFolder: Bool = false) {
@@ -45,6 +45,8 @@ struct UploadView: View {
     }
     @State private var note = "Upload via RepoPocket"
     @State private var picking = false
+    @State private var pickingPhotos = false
+    @State private var photoResult: Result<PhotoLibrarySelection?, Error>?
     @State private var pickingInbox = false
     @State private var inboxSelection: [URL] = []
     @State private var busy = false
@@ -86,6 +88,17 @@ struct UploadView: View {
                 Button("好", role: .cancel) { alertText = "" }
             } message: { Text(alertText) }
             .fileImporter(isPresented: $picking, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in Task { await select(result) } }
+            .sheet(isPresented: $pickingPhotos, onDismiss: {
+                let result = photoResult; photoResult = nil
+                guard api.isCurrentSession else { return }
+                do {
+                    if let selection = try result?.get() { Task { await selectPhotos(selection) } }
+                } catch { alertText = error.localizedDescription }
+            }) {
+                PhotoLibraryPicker(isValid: { api.isCurrentSession }) { result in
+                    photoResult = result; pickingPhotos = false
+                }
+            }
             .sheet(isPresented: $confirmCommit) {
                 AppNavigationStack {
                     List {
@@ -197,6 +210,7 @@ struct UploadView: View {
             Text("本地文件").font(.caption).foregroundStyle(.secondary).softGroupedRow(top: true)
             Button("待上传文件") { pickingInbox = true }.disabled(busy).softGroupedRow()
             Button { picking = true } label: { Label("选择文件", systemImage: "folder.badge.plus").padding(.vertical, 4) }.disabled(busy).softGroupedRow()
+            Button { pickingPhotos = true } label: { Label("选择照片", systemImage: "photo.on.rectangle").padding(.vertical, 4) }.disabled(busy).softGroupedRow()
         }
     }
     private func removePending(_ id: UUID) {
@@ -317,15 +331,15 @@ struct UploadView: View {
         let resolved = try await api.resolvedBranch(name, branch: requestedBranch)
         let head = try await api.workspaceHead(name, branch: resolved)
         let tree = try await api.uploadDestinationTree(name, head: head)
-        guard folder.isEmpty || tree.directories.contains(folder) else { throw AppError(text: "目标目录已不存在，请重新选择上传位置") }
+        guard folder.isEmpty || tree.containsDirectory(folder) else { throw AppError(text: "目标目录已不存在，请重新选择上传位置") }
         guard generation == targetGeneration, requestedRepo == repo, requestedBranch == branch, api.isCurrentSession else { throw CancellationError() }
         guard try await api.workspaceHead(name, branch: resolved) == head else { throw AppError(text: "核验期间远端已变化，请重试选择目标") }
         guard generation == targetGeneration, api.isCurrentSession else { throw CancellationError() }
-        return UploadDestination(target: RepositoryTarget(repo: name, branch: resolved, path: folder, head: head), files: tree.files, directories: tree.directories)
+        return UploadDestination(target: RepositoryTarget(repo: name, branch: resolved, path: folder, head: head), index: tree)
     }
     private func inheritMissingTargets(_ selected: UploadDestination) throws {
         for i in queue.indices where queue[i].local != nil && queue[i].path == nil {
-            _ = try queue[i].inheritTarget(folder: selected.target.path, head: selected.target.head, files: selected.files, directories: selected.directories)
+            _ = try queue[i].inheritTarget(folder: selected.target.path, head: selected.target.head, index: selected.index)
         }
     }
     @MainActor private func prepareInheritedTargets() async {
@@ -340,16 +354,16 @@ struct UploadView: View {
     private func automaticReplacement(_ item: PendingRepoItem) -> PendingRepoItem? {
         guard item.path == nil, let local = item.local, let destination else { return nil }
         let path = (destination.target.path.isEmpty ? "" : destination.target.path + "/") + local.lastPathComponent
-        guard let sha = destination.files[path] else { return nil }
+        guard let sha = destination.index.fileSHA(at: path) else { return nil }
         var replacement = item
         replacement.select(folder: destination.target.path, replacementPath: path, sha: sha, head: destination.target.head)
         return replacement
     }
     private func selectTarget(at index: Int, destination selected: UploadDestination) throws {
-        let inherited = try queue[index].inheritTarget(folder: selected.target.path, head: selected.target.head, files: selected.files, directories: selected.directories)
+        let inherited = try queue[index].inheritTarget(folder: selected.target.path, head: selected.target.head, index: selected.index)
         if !inherited, let file = queue[index].local {
             let path = (selected.target.path.isEmpty ? "" : selected.target.path + "/") + file.lastPathComponent
-            if let sha = selected.files[path] {
+            if let sha = selected.index.fileSHA(at: path) {
                 var replacement = queue[index]
                 replacement.select(folder: selected.target.path, replacementPath: path, sha: sha, head: selected.target.head)
                 pendingReplacement = replacement
@@ -367,6 +381,23 @@ struct UploadView: View {
                   let index = queue.firstIndex(where: { $0.id == replacement.id }) else { throw AppError(text: "目标已变化，请重新确认替换") }
             queue[index].select(folder: (path as NSString).deletingLastPathComponent, replacementPath: path, sha: sha, head: head)
         } catch { if !RefreshFailure.isCancellation(error) { alertText = error.localizedDescription } }
+    }
+    @MainActor private func selectPhotos(_ selection: PhotoLibrarySelection) async {
+        guard !busy, api.isCurrentSession else { return }
+        busy = true; progress = 0
+        defer { busy = false }
+        do {
+            let owner = staging, total = try queuedUploadBytes()
+            let pending = try await Task.detached(priority: .userInitiated) {
+                try owner.stagePhotos(selection, queuedBytes: total)
+            }.value
+            guard api.isCurrentSession, !Task.isCancelled else {
+                for item in pending { if let file = item.local { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) } }
+                return
+            }
+            queue.append(contentsOf: pending)
+            await prepareInheritedTargets()
+        } catch { if !RefreshFailure.isCancellation(error), api.isCurrentSession { alertText = error.localizedDescription } }
     }
     private func select(_ result: Result<[URL], Error>) async {
         busy = true; progress = 0
@@ -389,7 +420,7 @@ struct UploadView: View {
                     guard attrs[.type] as? FileAttributeType == .typeRegular else { throw AppError(text: "请选择普通文件：" + source.lastPathComponent) }
                     let size = (attrs[.size] as? NSNumber)?.int64Value ?? Int64.max
                     _ = try RepoQueue.addingUploadBytes(size, to: total)
-                    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                    let folder = staging.root.appendingPathComponent(UUID().uuidString, isDirectory: true)
                     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                     let copy = folder.appendingPathComponent(source.lastPathComponent)
                     do { try FileManager.default.copyItem(at: source, to: copy) } catch { try? FileManager.default.removeItem(at: folder); throw error }
@@ -420,25 +451,54 @@ struct UploadView: View {
         let resolved = try await api.resolvedBranch(repo, branch: branch)
         let head = try await api.workspaceHead(repo, branch: resolved)
         let tree = try await api.uploadDestinationTree(repo, head: head)
-        try RepoQueue.validate(queue, head: head, files: tree.files, directories: tree.directories)
         guard api.isCurrentSession else { throw CancellationError() }
         let capturedItems = queue, capturedRepo = repo, capturedNote = note
         return try await Task.detached(priority: .userInitiated) {
-            try RepoQueue.reviewFingerprint(capturedItems, repo: capturedRepo, branch: resolved, message: capturedNote)
+            try RepoQueue.validate(capturedItems, head: head, index: tree)
+            return try RepoQueue.reviewFingerprint(capturedItems, repo: capturedRepo, branch: resolved, message: capturedNote)
         }.value
     }
     @MainActor private func commit() async {
         guard !busy, let authorized = reviewFingerprint else { return }
+        let owner = staging
+        defer { withExtendedLifetime(owner) {} }
         busy = true; progress = 0; reviewError = ""
         defer { busy = false }
         do {
             guard try await checkedFingerprint() == authorized else { throw AppError(text: "文件或目标已变化，请重新检查并确认。") }
             try await api.commitQueue(repo: repo, branch: branch, items: queue, message: note)
+            try Task.checkCancellation(); guard api.isCurrentSession else { return }
             for item in queue { if let url = item.local { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) } }
-            queue = []; progress = 1; confirmCommit = false; alertText = "队列已在一次非强制 Git 提交中完成。"
+            queue = []; progress = 1; confirmCommit = false; alertText = ""
+            AppFeedback.show("队列已提交到 GitHub", api: api)
         } catch {
             reviewFingerprint = nil
             if !RefreshFailure.isCancellation(error) { reviewError = error.localizedDescription }
         }
     }
+}
+
+private final class UploadStaging: ObservableObject {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("RepoPocket-upload-" + UUID().uuidString, isDirectory: true)
+    func stagePhotos(_ selection: PhotoLibrarySelection, queuedBytes: Int64) throws -> [PendingRepoItem] {
+        var pending: [PendingRepoItem] = [], total = queuedBytes, accepted = false
+        defer {
+            if !accepted { for item in pending { if let file = item.local { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) } } }
+            withExtendedLifetime(selection) {}
+        }
+        for source in selection.files {
+            try Task.checkCancellation()
+            let size = (try FileManager.default.attributesOfItem(atPath: source.path)[.size] as? NSNumber)?.int64Value ?? Int64.max
+            total = try RepoQueue.addingUploadBytes(size, to: total)
+            let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let copy = folder.appendingPathComponent(source.lastPathComponent)
+            do { try FileManager.default.moveItem(at: source, to: copy) }
+            catch { try? FileManager.default.removeItem(at: folder); throw error }
+            pending.append(PendingRepoItem(local: copy, size: size))
+        }
+        accepted = true
+        return pending
+    }
+    deinit { try? FileManager.default.removeItem(at: root) }
 }

@@ -568,6 +568,7 @@ final class StyleBoundaryTests: XCTestCase {
         XCTAssertTrue(branch.exists)
         XCTAssertTrue(app.staticTexts["构建产物"].exists)
         keepScreenshot(app, name: "workflow-run-details-collapsed")
+        XCTAssertFalse(app.buttons["workflow-run-summary"].exists)
         for _ in 0..<3 {
             details.tap()
             XCTAssertEqual(details.value as? String, "已展开")
@@ -690,7 +691,12 @@ final class StyleBoundaryTests: XCTestCase {
         XCTAssertTrue(app.buttons["workflow-run-1"].waitForExistence(timeout: 20))
         chooseWorkflowAction("多选", in: app)
         let first = app.buttons["workflow-run-1"], second = app.buttons["workflow-run-2"]
-        XCTAssertTrue(first.waitForExistence(timeout: 10)); first.tap(); second.tap()
+        for row in [first, second] {
+            let selectable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND value == %@", "未选中"), object: row)
+            XCTAssertEqual(XCTWaiter.wait(for: [selectable], timeout: 10), .completed)
+            row.tap()
+            XCTAssertEqual(row.value as? String, "已选中")
+        }
         let running = app.buttons["workflow-run-3"]
         reveal(running, in: app)
         XCTAssertFalse(running.isEnabled, "An unfinished run cannot be selected for deletion")
@@ -699,7 +705,9 @@ final class StyleBoundaryTests: XCTestCase {
         XCTAssertTrue(confirm.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'fixture-owner/sample' AND label CONTAINS '2'")).firstMatch.exists)
         app.buttons["取消"].tap()
-        XCTAssertTrue(first.exists, "Cancelling must keep every selected run")
+        for row in [first, second] {
+            XCTAssertEqual(row.value as? String, "已选中", "Cancelling must keep every selected run")
+        }
         app.buttons["删除（2）"].tap(); confirm.tap()
         let result = app.staticTexts["workflow-selection-result"]
         reveal(result, in: app)
@@ -720,19 +728,118 @@ final class StyleBoundaryTests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-style-preview", "-download-completion-style-preview"]; app.launch()
-        let completed = app.buttons["模拟 ZIP 保存完成"]
+        let completed = app.buttons["feedback-preview-download"]
         XCTAssertTrue(completed.waitForExistence(timeout: 20))
-        for attempt in 0..<2 {
-            completed.tap()
-            let alert = app.alerts["下载完成"]
-            XCTAssertTrue(alert.waitForExistence(timeout: 5))
-            XCTAssertTrue(alert.staticTexts.matching(NSPredicate(format: "label CONTAINS 'my-python.zip' AND label CONTAINS '已保存到：/Downloads/RepoPocket'")).firstMatch.exists)
-            XCTAssertFalse(alert.staticTexts.matching(NSPredicate(format: "label CONTAINS '/private/'")).firstMatch.exists)
-            if attempt == 0 { keepScreenshot(app, name: "repository-zip-completion") }
-            alert.buttons["好"].tap()
-            XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: alert)], timeout: 5), .completed)
+        let ring = app.descendants(matching: .any).matching(identifier: "feedback-preview-ring").firstMatch
+        XCTAssertTrue(ring.exists)
+        XCTAssertEqual(ring.value as? String, "已接收 35%")
+        XCTAssertLessThanOrEqual(ring.frame.width, 26)
+        app.buttons["feedback-preview-advance"].tap()
+        XCTAssertEqual(ring.value as? String, "已接收 75%")
+        let examples = [("feedback-preview-download", "下载完成"),
+                        ("feedback-preview-copy", "仓库链接已复制"),
+                        ("feedback-preview-upload", "附件上传成功"),
+                        ("feedback-preview-download", "下载完成")]
+        for (attempt, example) in examples.enumerated() {
+            app.buttons[example.0].tap()
+            let feedback = app.descendants(matching: .any).matching(identifier: "app-success-feedback").firstMatch
+            XCTAssertTrue(feedback.waitForExistence(timeout: 5))
+            XCTAssertEqual(feedback.label, example.1)
+            XCTAssertFalse(app.alerts["下载完成"].exists)
+            XCTAssertFalse(app.alerts["提示"].exists)
+            if attempt == 0 {
+                keepScreenshot(app, name: "repository-zip-completion")
+                let through = app.buttons["feedback-through-button"]
+                XCTAssertTrue(through.isHittable)
+                through.tap()
+                XCTAssertEqual(through.label, "点击计数：1")
+            }
+            XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: feedback)], timeout: 10), .completed)
+        }
+        app.buttons["feedback-stale-button"].tap()
+        XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "app-success-feedback").firstMatch.exists)
+        XCTAssertFalse(app.staticTexts["不应显示的旧账号提示"].exists)
+    }
+    func testSuccessFeedbackDoesNotReplayAfterBackground() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-style-preview", "-download-completion-style-preview", "-feedback-lifecycle-style-preview"]; app.launch()
+        XCTAssertTrue(app.buttons["feedback-preview-download"].waitForExistence(timeout: 20))
+        // Resolve a fresh AX query on every poll, including after each activation.
+        func feedback() -> XCUIElement {
+            app.descendants(matching: .any).matching(identifier: "app-success-feedback").firstMatch
+        }
+        let initialEvidence = app.staticTexts["feedback-lifecycle-deactivation"].label.components(separatedBy: "|")
+        guard initialEvidence.count == 2, let initialActivation = Int(initialEvidence[0]), initialEvidence[1] == "none" else {
+            XCTFail("Missing initial activation observer"); return
+        }
+        var activationCount = initialActivation
+        let examples = [("download", "下载完成"), ("copy", "仓库链接已复制"), ("upload", "附件上传成功")]
+        for (operation, title) in examples {
+            let trigger = app.buttons["feedback-preview-" + operation]
+            trigger.tap()
+            XCTAssertTrue(feedback().exists)
+            XCTAssertEqual(feedback().label, title)
+            guard let shownID = feedback().value as? String, UUID(uuidString: shownID) != nil else {
+                XCTFail("A real displayed toast UUID is required"); return
+            }
+            keepScreenshot(app, name: "feedback-lifecycle-" + operation + "-before-background")
+            // Do not let an already auto-dismissed toast make the lifecycle check pass.
+            guard feedback().exists else { XCTFail("Toast must still be visible before Home: " + title); return }
+            for activation in 0..<2 {
+                XCUIDevice.shared.press(.home)
+                let backgrounded = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    app.state == .runningBackground || app.state == .runningBackgroundSuspended
+                }, object: nil)
+                XCTAssertEqual(XCTWaiter.wait(for: [backgrounded], timeout: 10), .completed)
+                app.activate()
+                XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+                XCTAssertFalse(feedback().exists, "Foreground must not replay " + title)
+                let replayed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    feedback().exists
+                }, object: nil)
+                replayed.isInverted = true
+                XCTAssertEqual(XCTWaiter.wait(for: [replayed], timeout: 3.5), .completed,
+                               "Discarded success must stay absent across the full toast duration")
+                XCTAssertFalse(feedback().exists)
+                activationCount += 1
+                let expectedActivation = activationCount
+                let updated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    app.staticTexts["feedback-lifecycle-deactivation"].label.hasPrefix(String(expectedActivation) + "|")
+                }, object: nil)
+                XCTAssertEqual(XCTWaiter.wait(for: [updated], timeout: 5), .completed,
+                               "Each real activation must publish a fresh sequence")
+                let witness = app.staticTexts["feedback-lifecycle-deactivation"].label
+                let fields = witness.components(separatedBy: "|")
+                XCTAssertEqual(fields.first, String(expectedActivation))
+                if activation == 0 {
+                    guard fields.count == 4, let age = Double(fields[3]), age.isFinite else {
+                        XCTFail("Missing real deactivation evidence: " + witness); return
+                    }
+                    XCTAssertEqual(fields[1], shownID)
+                    XCTAssertEqual(fields[2], title)
+                    XCTAssertGreaterThanOrEqual(age, 0)
+                    XCTAssertLessThan(age, 2.9, "Toast must be alive at the actual scene deactivation")
+                    print("FEEDBACK_DEACTIVATION " + witness)
+                } else {
+                    XCTAssertEqual(witness, String(expectedActivation) + "|none", "Evidence must be consumed, not reused on another activation")
+                }
+                print("FEEDBACK_ACTIVATION " + operation + " " + witness)
+                keepScreenshot(app, name: "feedback-lifecycle-" + operation + "-after-foreground-" + String(activation))
+            }
+            app.buttons["feedback-preview-" + operation].tap()
+            XCTAssertTrue(feedback().waitForExistence(timeout: 5), "A NEW operation must still show feedback")
+            XCTAssertEqual(feedback().label, title)
+            let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                !feedback().exists
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 10), .completed,
+                           "New feedback must auto-dismiss without a tap")
+            XCTAssertFalse(feedback().exists)
+            keepScreenshot(app, name: "feedback-lifecycle-" + operation + "-new-auto-dismissed")
         }
     }
+
     func testLocalBranchCreationHasConfirmationAndRejectsInvalidName() {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -740,16 +847,16 @@ final class StyleBoundaryTests: XCTestCase {
         let manage = app.buttons["localgit.branches"]
         XCTAssertTrue(manage.waitForExistence(timeout: 40)); tapReady(manage, in: app)
         let create = app.buttons["从当前 HEAD 新建并切换"]
-        XCTAssertTrue(create.waitForExistence(timeout: 15)); create.tap()
+        XCTAssertTrue(create.waitForExistence(timeout: 15)); tapReady(create, in: app)
         let alert = app.alerts["从当前 HEAD 新建并切换"]
         XCTAssertTrue(alert.waitForExistence(timeout: 5))
         XCTAssertTrue(alert.buttons["新建并切换"].exists, "The empty-field alert must still show its confirmation button")
-        alert.buttons["取消"].tap(); create.tap()
+        alert.buttons["取消"].tap(); tapReady(create, in: app)
         let field = alert.textFields["新分支名称"]
         XCTAssertTrue(field.waitForExistence(timeout: 5)); field.tap(); dismissKeyboardIntroduction(app); field.typeText("bad..name")
         let confirm = alert.buttons["新建并切换"]
         XCTAssertTrue(confirm.isHittable); keepScreenshot(app, name: "local-branch-create-confirmation"); confirm.tap()
-        let failure = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "分支名称")).firstMatch
+        let failure = app.staticTexts["分支名称无效。"]
         XCTAssertTrue(failure.waitForExistence(timeout: 15), "Invalid names must show the native validation error, not silently close")
         XCTAssertFalse(app.staticTexts["已创建并切换到本地分支：bad..name"].exists)
     }
@@ -947,9 +1054,11 @@ final class StyleBoundaryTests: XCTestCase {
             dy: (file.frame.midY - card.frame.minY) / card.frame.height)).tap()
         XCTAssertTrue(app.buttons["删除附件"].waitForExistence(timeout: 5)); app.buttons["删除附件"].tap()
         XCTAssertTrue(app.buttons["删除"].waitForExistence(timeout: 5)); app.buttons["取消"].tap()
-        // Copy alert and delete cancellation must not lock the next presentation.
+        // Copy feedback is non-modal; delete cancellation must not lock the next presentation.
         file.tap(); app.buttons["复制下载链接"].tap()
-        XCTAssertTrue(app.buttons["好"].waitForExistence(timeout: 5)); app.buttons["好"].tap()
+        let copied = app.descendants(matching: .any).matching(NSPredicate(format: "label == '下载链接已复制'")).firstMatch
+        XCTAssertTrue(copied.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.alerts["下载链接已复制"].exists)
         let third = app.buttons["release-asset-3"]
         third.tap(); app.buttons["删除附件"].tap()
         XCTAssertTrue(app.buttons["删除"].waitForExistence(timeout: 5)); app.buttons["删除"].tap()
@@ -960,15 +1069,19 @@ final class StyleBoundaryTests: XCTestCase {
         let status = app.staticTexts["release-download-status-1"]
         XCTAssertTrue(status.label.contains("下载失败"))
         retry.tap()
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS '40%'"), object: status)], timeout: 10), .completed)
+        let ring = app.descendants(matching: .any)["release-download-ring-1"]
+        XCTAssertTrue(ring.waitForExistence(timeout: 10))
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS '40%'"), object: ring)], timeout: 10), .completed)
+        XCTAssertFalse(status.label.contains("%"), "Visible status uses real received/total bytes, not duplicate percentages")
         keepScreenshot(app, name: "release-inline-progress")
         app.buttons["取消下载"].tap()
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == '下载已取消'"), object: status)], timeout: 5), .completed)
         retry.tap()
-        let completion = app.alerts["下载完成"]
+        let completion = app.descendants(matching: .any).matching(NSPredicate(format: "label == '下载完成'")).firstMatch
         XCTAssertTrue(completion.waitForExistence(timeout: 15))
-        completion.buttons["好"].tap()
+        XCTAssertFalse(app.alerts["下载完成"].exists)
         XCTAssertFalse(status.exists, "Success must not leave a permanent saved-path row")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: completion)], timeout: 8), .completed)
     }
     func testSharedProfileFollowStateAndFailureHandling() {
         continueAfterFailure = false
@@ -1179,6 +1292,40 @@ final class StyleBoundaryTests: XCTestCase {
         XCTAssertTrue(delivered.waitForExistence(timeout: 20))
         XCTAssertTrue(app.buttons["reply-comment-73"].exists)
     }
+    func testCommentPhotoLibraryCancellationPreservesQuotedDraft() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-style-preview", "-user-connections-style-preview", "-comment-photos-writable-preview"]
+        app.launch()
+        expandHomeIssues(in: app)
+        let issue = app.buttons["home-issue-4"]
+        XCTAssertTrue(issue.waitForExistence(timeout: 20)); issue.tap()
+        XCTAssertTrue(app.staticTexts["Issue fixture body"].waitForExistence(timeout: 15))
+        app.buttons["讨论评论"].tap()
+        let reply = app.buttons["reply-comment-71"]
+        XCTAssertTrue(reply.waitForExistence(timeout: 15)); reply.tap()
+        let editor = app.textViews["Markdown 正文"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 10)); editor.tap(); editor.typeText("preserved photo draft")
+        let choose = app.buttons["comment-choose-photos"]
+        let form = app.tables.firstMatch.exists ? app.tables.firstMatch : app.collectionViews.firstMatch
+        reveal(choose, in: app, scroll: form)
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: choose)], timeout: 15), .completed)
+        choose.tap()
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == false"), object: choose)], timeout: 15), .completed)
+        let nativeCancel = app.buttons.matching(identifier: "Cancel").firstMatch
+        let cancelReady = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND enabled == true AND hittable == true"), object: nativeCancel)
+        XCTAssertEqual(XCTWaiter.wait(for: [cancelReady], timeout: 15), .completed, app.debugDescription)
+        keepScreenshot(app, name: "comment-system-photo-library")
+        nativeCancel.tap()
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: nativeCancel)], timeout: 10), .completed)
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        XCTAssertEqual(editor.value as? String, "preserved photo draft")
+        let recipient = app.staticTexts["reply-recipient"]
+        for _ in 0..<5 { if recipient.exists && recipient.isHittable { break }; app.swipeDown() }
+        XCTAssertTrue(recipient.waitForExistence(timeout: 10))
+        XCTAssertEqual(recipient.label, "回复 @fixture-follower")
+        XCTAssertTrue(app.buttons["发送"].isEnabled)
+    }
     func testActivityCalendarSelectsDayAndShowsEvents() {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -1251,10 +1398,9 @@ final class StyleBoundaryTests: XCTestCase {
         XCTAssertTrue(token.waitForExistence(timeout: 5))
         token.tap(); token.typeText("fixture-charlie")
         app.buttons["验证并安全保存"].tap()
-        let authorization = app.alerts["GitHub 授权成功"]
-        XCTAssertTrue(authorization.waitForExistence(timeout: 10))
-        XCTAssertTrue(authorization.staticTexts["授权成功，账号 @fixture-charlie 已保存。"].exists)
-        authorization.buttons["好"].tap()
+        let feedback = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier == %@ AND label == %@", "app-success-feedback", "GitHub 授权成功")).firstMatch
+        XCTAssertTrue(feedback.waitForExistence(timeout: 10))
         let active = app.staticTexts["fixture-active-account"]
         let completed = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == '303' AND hittable == true"), object: active)], timeout: 20) == .completed
         if !completed {
@@ -1263,6 +1409,10 @@ final class StyleBoundaryTests: XCTestCase {
         XCTAssertTrue(completed,
                       "The current account session must verify and save the new account: " + app.debugDescription)
         if switchFirst { keepScreenshot(app, name: "account-session-after-switch") }
+        app.buttons["打开账号管理"].tap()
+        let details = app.staticTexts["授权成功，账号 @fixture-charlie 已保存。"]
+        if !details.isHittable { app.swipeUp() }
+        XCTAssertTrue(details.waitForExistence(timeout: 10))
     }
     func testLocalChangeDeletionUsesGuardedConfirmationAndCanCancel() {
         continueAfterFailure = false
@@ -1279,6 +1429,42 @@ final class StyleBoundaryTests: XCTestCase {
         app.buttons["关闭"].tap()
         XCTAssertTrue(file.waitForExistence(timeout: 10), "Cancelling confirmation must retain the selected file")
     }
+    func testLocalPhotoLibraryCancelsAtRootAndNestedDirectory() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-style-preview", "-local-git-style-preview"]
+        app.launch()
+        openProjectRootAddMenu(app)
+        XCTAssertTrue(app.buttons["导入照片"].waitForExistence(timeout: 5))
+        app.buttons["导入照片"].tap()
+        cancelSystemPhotoLibrary(app)
+        XCTAssertTrue(app.buttons["localgit.project-actions"].waitForExistence(timeout: 10))
+        openProjectFiles(app)
+        for name in ["目标", "子目录"] {
+            let matches = app.buttons.matching(identifier: name)
+            let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in matches.allElementsBoundByIndex.contains { $0.isHittable } }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed)
+            matches.allElementsBoundByIndex.first(where: { $0.isHittable })!.tap()
+        }
+        let destination = app.staticTexts["添加目标：目标/子目录"]
+        XCTAssertTrue(destination.waitForExistence(timeout: 10))
+        let add = app.buttons["localgit.add"]
+        add.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.buttons["导入照片"].waitForExistence(timeout: 5))
+        app.buttons["导入照片"].tap()
+        cancelSystemPhotoLibrary(app)
+        XCTAssertTrue(destination.waitForExistence(timeout: 10))
+        XCTAssertEqual(add.label, "添加到目标/子目录")
+        keepScreenshot(app, name: "local-photo-import-destination")
+    }
+
+    private func cancelSystemPhotoLibrary(_ app: XCUIApplication) {
+        let cancel = app.buttons.matching(NSPredicate(format: "label == %@ OR label == %@", "取消", "Cancel")).firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 15), app.debugDescription)
+        cancel.tap()
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: cancel)], timeout: 10), .completed)
+    }
+
     func testLocalImportDestinationClosesAtNestedFolder() {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -1313,9 +1499,13 @@ final class StyleBoundaryTests: XCTestCase {
         app.launchArguments = ["-style-preview", "-local-git-style-preview"]
         app.launch()
         let folder = app.buttons["localgit.folder.debs"]
-        XCTAssertTrue(folder.waitForExistence(timeout: 40)); folder.tap()
-        let file = app.staticTexts["package-01.deb"]
-        XCTAssertTrue(file.waitForExistence(timeout: 10))
+        XCTAssertTrue(folder.waitForExistence(timeout: 40)); tapReady(folder, in: app)
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "已展开"), object: folder)], timeout: 10), .completed, app.debugDescription)
+        let files = app.buttons.matching(NSPredicate(format: "label == %@ OR label BEGINSWITH %@", "package-01.deb", "package-01.deb、"))
+        let file = files.firstMatch
+        XCTAssertTrue(file.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(files.count, 1, "Target the file button, not its selection checkbox")
+        waitReady(file, in: app)
         XCTAssertFalse(app.buttons["更多操作：package-01.deb"].exists)
         file.press(forDuration: 1)
         XCTAssertTrue(app.buttons["删除文件"].waitForExistence(timeout: 5))

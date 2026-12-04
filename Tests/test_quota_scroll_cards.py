@@ -17,7 +17,7 @@ class QuotaScrollCardTests(unittest.TestCase):
         self.assertIn('directoryRows', browser)
     def test_reference_layout_has_no_custom_animation(self):
         shared = source('WorkspaceSelectionUI.swift').split('struct QuotaScrollStack', 1)[1]
-        for token in ['ScrollView {', 'VStack(spacing: 10)', 'VStack(spacing: 0)', 'cornerRadius: 14', '.secondarySystemGroupedBackground']:
+        for token in ['ScrollView {', 'VStack(spacing: 10)', 'VStack(spacing: 0)', 'cornerRadius: AppSurfaceMetrics.cardRadius', '.secondarySystemGroupedBackground']:
             self.assertIn(token, shared)
         for token in ['withAnimation', '.animation(', 'GeometryReader', '.frame(height:']:
             self.assertNotIn(token, shared)

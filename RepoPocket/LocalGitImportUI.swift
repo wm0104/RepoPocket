@@ -4,6 +4,8 @@ import SwiftUI
     @Published var picker: WorkspaceImportRequest? {
         didSet { if picker != nil { pickerDismissed = false } }
     }
+    @Published var pickingPhotos = false
+    var photoResult: Result<PhotoLibrarySelection?, Error>?
     @Published private(set) var busy = false
     @Published private(set) var message = ""
     @Published var confirmFolder = false
@@ -35,8 +37,9 @@ import SwiftUI
             do {
                 let result = try await LocalGitEngine.shared.importFiles(sources, project: project,
                     internalRoot: internalRoot, directory: directory, replaceExisting: replaceExisting, generation: generation)
-                guard generation == AccountStore.generation else { return }
+                guard !Task.isCancelled, generation == AccountStore.generation else { return }
                 importedPaths = result.paths
+                if !result.paths.isEmpty { AppFeedback.show("已导入 \(result.paths.count) 个文件", session: generation) }
                 message = "已导入 \(result.paths.count) 个文件，保留原目录结构。" + (result.skipped.isEmpty ? "" : "已跳过 \(result.skipped.count) 个同名文件。") + "变化文件已选中，可一次创建本地提交后推送；相同内容不产生新提交。"
             } catch {
                 guard generation == AccountStore.generation else { return }
@@ -48,6 +51,16 @@ import SwiftUI
         }
     }
     func cancel() { task?.cancel() }
+    func acceptPhotos(project: LocalGitProject, internalRoot: URL, directory: String,
+                      generation: UUID, changed: @escaping ([String]) -> Void) {
+        let result = photoResult; photoResult = nil
+        guard generation == AccountStore.generation else { return }
+        do {
+            guard let selection = try result?.get() else { return }
+            accept(LocalGitImportSources(selection.files, retaining: selection), project: project,
+                   internalRoot: internalRoot, directory: directory, generation: generation, changed: changed)
+        } catch { message = error.localizedDescription }
+    }
 }
 
 struct LocalGitImportPresentation: ViewModifier {
@@ -64,6 +77,14 @@ struct LocalGitImportPresentation: ViewModifier {
                 else { importer.accept(urls, project: project, internalRoot: internalRoot, directory: directory, generation: generation, changed: changed) }
                 importer.picker = nil
             }.id(request.id)
+        }
+        .sheet(isPresented: $importer.pickingPhotos, onDismiss: {
+            importer.acceptPhotos(project: project, internalRoot: internalRoot, directory: directory,
+                                  generation: generation, changed: changed)
+        }) {
+            PhotoLibraryPicker(isValid: { generation == AccountStore.generation }) { result in
+                importer.photoResult = result; importer.pickingPhotos = false
+            }
         }
         .alert("导入整个文件夹", isPresented: $importer.confirmFolder) {
             Button("导入全部，更新同名文件") { start(replaceExisting: true) }
